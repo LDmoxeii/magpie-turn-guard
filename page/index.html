@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.3.4</span>
+          <span class="version-badge">v1.3.5</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -154,7 +154,7 @@
         </label>
       </div>
       <p class="hint call-qual-hint">
-        当前上下文少于 15 轮助手回复或少于 2 条真实文本用户消息时，插件会临时提醒模型优先完成实质工作、适时等待真实用户反馈；不会代替用户提问或人为填充回复。提醒不能保证通过判卷，<code>429</code> 免计规则仍由 Pirten 服务端决定。
+        Pirten 管理员确认允许使用子代理，但每个独立会话各自需要至少 2 轮真实用户互动和 15 轮助手/工具回复；子代理应分工负责不同完整模块，避免重复任务或短小零碎调用。轻提醒只按当前请求中可见的文本用户消息与助手回复段估算，不能确认服务端计分或代替用户互动，也不会要求凑轮数。Pirten 仅支持 Responses 纯文本；不要向它发送图片。若收到 429，可能是并发已满或单轮输出预占过大；当客户端上限极高时可按管理员建议尝试 8192/16384，插件不会擅自降低上限。
       </p>
       <div class="header-sync-box">
         <div class="header-sync-head">

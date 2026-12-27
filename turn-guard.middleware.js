@@ -679,18 +679,38 @@ function countGenuineUserPrompts(items) {
   return count
 }
 
-function buildPirtenQualificationGuidance(totalTurns, userPrompts) {
+function isIndependentSubagentSession(clientMetadata) {
+  if (!clientMetadata || typeof clientMetadata !== "object" || Array.isArray(clientMetadata)) return false
+  const turnMetadata = parseJsonObjectSafe(clientMetadata["x-codex-turn-metadata"])
+  const parentKeys = ["parent_session_id", "parent_thread_id", "forked_from_thread_id"]
+  for (let index = 0; index < parentKeys.length; index++) {
+    const key = parentKeys[index]
+    if (typeof clientMetadata[key] === "string" && clientMetadata[key].trim()) return true
+    if (turnMetadata && typeof turnMetadata[key] === "string" && turnMetadata[key].trim()) return true
+  }
+  return false
+}
+
+function buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent) {
   const guidance = [
-    "Pirten 会话质量提示：单个会话需要至少 15 轮实质助手回复和至少 2 轮真实用户提问/验收互动，并等待输出完整结束。",
-    "尽量在同一线程连续推进当前任务；不要把独立会话、工具调用或本提示当作用户互动。",
+    "Pirten 会话质量提示：单个独立会话需要至少 2 轮真实用户提问/互动，以及至少 15 轮助手回复（含工具调用），并等待回复完整结束。会话以 Pirten 服务端的实际切分为准。",
   ]
+  if (isSubagent) {
+    guidance.push("这是独立子代理会话，需单独满足上述条件。只完成分配给你的独立模块，避免与其他子代理重复同一任务或同一提示词；需要澄清/验收时向主代理提出具体问题并等待其真实回复。")
+  } else {
+    guidance.push("允许使用子代理。让每个子代理负责完整、独立且不同的模块；不要频繁拆出“问一句/查一行就关闭”的短任务，也不要向多个子代理发送重复任务或相同提示词。")
+  }
   if (totalTurns < 15) {
     guidance.push("若当前任务仍有实质工作，请继续完成计划中的步骤；不要为了轮数制造填充内容。")
   }
   if (userPrompts < 2) {
-    guidance.push("只有在确实需要澄清、验收或迭代时才向用户提出相关问题，并等待用户真实回复；不要伪造或代替用户发言。")
+    guidance.push(isSubagent
+      ? "若任务需要进一步澄清或验收，可向主代理提出具体问题并等待真实回复；不得伪造用户消息、重复提问或只为达标而延长会话。"
+      : "若任务确实需要进一步澄清或验收，可向用户提出具体问题并等待真实回复；不得伪造用户消息、重复提问或只为达标而延长会话。")
   }
-  guidance.push("如果任务已完成且没有有价值的后续，应正常结束。若遇到 429，明确告知限流并避免无效连续重试；是否免计由 Pirten 服务端决定。")
+  guidance.push("任务已完成且没有有价值的后续时应正常结束，不要为了判卷凑轮数。遇到 429 不等于封号，可能是并发已满或单轮 max_output_tokens 预占过大；若客户端显式设了很大的上限（如 128k），可建议用户按 Pirten 管理员建议调到 8192 或 16384，并暂停无效重试。429 是否免计由服务端决定。")
+  guidance.push("Pirten 当前仅支持 OpenAI Responses 纯文本；不要假装看到了图片，也不要静默丢弃图片来重试。若出现涉及代码/上下文的安全误判，不要重复重试或暴露真实密钥，向用户说明可脱敏后向服务方复核。间歇性 502 可能是上游问题，持续出现时先停止重试；偶发恢复后再继续。")
+  guidance.push("管理员曾公告短会话豁免及后续按实际用量加权规则；具体过渡状态和权重公式以服务端公告/面板为准，不要假定任何短会话必然免计。")
   return "[Pirten 会话守护提醒]\n" + guidance.join("\n")
 }
 
@@ -1128,6 +1148,7 @@ function guardCallResponsesBody(body, opts, ctx) {
   const { firstModelIdx, turns } = segmentResponsesInput(input)
   const totalTurns = turns.length
   const userPrompts = countGenuineUserPrompts(input)
+  const isSubagent = isIndependentSubagentSession(body.client_metadata)
   let protectedItems = new Set()
   const retainedInstructions = firstModelIdx >= 0
     ? selectRetainedInstructions(input, firstModelIdx, input.length)
@@ -1187,7 +1208,7 @@ function guardCallResponsesBody(body, opts, ctx) {
     nextBody = { ...body, prompt_cache_key: rotatedUuid }
   }
   nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, true)
-  const pirtenGuidance = buildPirtenQualificationGuidance(totalTurns, userPrompts)
+  const pirtenGuidance = buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent)
   const hasExistingPirtenInstructions = typeof nextBody.instructions === "string" && nextBody.instructions.includes("[Pirten 会话守护提醒]")
   if (isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts) && !hasExistingPirtenInstructions) {
     nextBody.instructions = [nextBody.instructions, pirtenGuidance].filter(value => typeof value === "string" && value.trim()).join("\n\n")
@@ -1354,6 +1375,7 @@ function guardCallChatBody(body, opts, ctx) {
   const { firstModelIdx, turns } = segmentChatMessages(msgs)
   const totalTurns = turns.length
   const userPrompts = countGenuineUserPrompts(msgs)
+  const isSubagent = isIndependentSubagentSession(body.client_metadata)
   const cutTurns = opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2
     ? computeAlignedCallTurnCut(totalTurns, opts)
     : 0
@@ -1384,7 +1406,7 @@ function guardCallChatBody(body, opts, ctx) {
     nextBody.messages = nextBody.messages.slice()
     nextBody.messages.splice(insertAt, 0, {
       role: "system",
-      content: buildPirtenQualificationGuidance(totalTurns, userPrompts),
+      content: buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent),
     })
   }
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
