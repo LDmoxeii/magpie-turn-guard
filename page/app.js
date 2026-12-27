@@ -14,6 +14,7 @@ const DEFAULTS = {
   callPolicyVersion: 3,
   callRotateMinutes: 0,
   callRotateTurns: 75,
+  pirtenQualityAssistEnabled: true,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -423,6 +424,7 @@ function fillForm(raw) {
   document.getElementById("call-guard-toggle").checked = o.callGuardEnabled !== false
   document.getElementById("call-rotate-minutes").value = o.callRotateMinutes
   document.getElementById("call-rotate-turns").value = o.callRotateTurns
+  document.getElementById("pirten-quality-assist-toggle").checked = o.pirtenQualityAssistEnabled !== false
   document.getElementById("call-fold-toggle").checked = o.callFoldEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
   document.getElementById("log-compactions").checked = o.logCompactions !== false
@@ -498,6 +500,7 @@ function collectForm() {
     callPolicyVersion: DEFAULTS.callPolicyVersion,
     callRotateMinutes,
     callRotateTurns,
+    pirtenQualityAssistEnabled: document.getElementById("pirten-quality-assist-toggle").checked,
     callFoldEnabled: document.getElementById("call-fold-toggle").checked,
     callFoldMaxTurns: currentCallFoldMaxTurns,
     callFoldKeepTurns: currentCallFoldKeepTurns,
@@ -721,6 +724,9 @@ async function init() {
     scheduleSave({ immediate: true })
   })
   document.getElementById("call-fold-toggle").addEventListener("change", () => {
+    scheduleSave({ immediate: true })
+  })
+  document.getElementById("pirten-quality-assist-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
   const fields = [

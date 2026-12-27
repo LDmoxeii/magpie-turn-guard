@@ -15,6 +15,7 @@ const DEFAULT_OPTIONS = {
   callPolicyVersion: 3,
   callRotateMinutes: 0,
   callRotateTurns: 75,
+  pirtenQualityAssistEnabled: true,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -281,6 +282,7 @@ function resolveOptions(raw) {
     callPolicyVersion: isLegacyCallDefaults || isPreviousCallDefaults ? DEFAULT_OPTIONS.callPolicyVersion : callPolicyVersion,
     callRotateMinutes,
     callRotateTurns,
+    pirtenQualityAssistEnabled: src.pirtenQualityAssistEnabled !== false,
     callFoldEnabled: src.callFoldEnabled !== false,
     callFoldMaxTurns,
     callFoldKeepTurns,
@@ -659,6 +661,56 @@ function isGenuineUserMessage(item) {
     if (typeof part.text === "string" && !part.thought) {
       if (stripInjectedUserWrappers(part.text).length > 0) return true
     }
+  }
+  return false
+}
+
+function countGenuineUserPrompts(items) {
+  let count = 0
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]
+    if (!isGenuineUserMessage(item)) continue
+    const content = typeof item.content === "string"
+      ? item.content
+      : item.content.map((part) => part && typeof part.text === "string" ? part.text : "").join("\n")
+    if (/<turn-guard-(?:checkpoint|session-handoff)\b/i.test(content)) continue
+    count++
+  }
+  return count
+}
+
+function buildPirtenQualificationGuidance(totalTurns, userPrompts) {
+  const guidance = [
+    "Pirten 会话质量提示：单个会话需要至少 15 轮实质助手回复和至少 2 轮真实用户提问/验收互动，并等待输出完整结束。",
+    "尽量在同一线程连续推进当前任务；不要把独立会话、工具调用或本提示当作用户互动。",
+  ]
+  if (totalTurns < 15) {
+    guidance.push("若当前任务仍有实质工作，请继续完成计划中的步骤；不要为了轮数制造填充内容。")
+  }
+  if (userPrompts < 2) {
+    guidance.push("只有在确实需要澄清、验收或迭代时才向用户提出相关问题，并等待用户真实回复；不要伪造或代替用户发言。")
+  }
+  guidance.push("如果任务已完成且没有有价值的后续，应正常结束。若遇到 429，明确告知限流并避免无效连续重试；是否免计由 Pirten 服务端决定。")
+  return "[Pirten 会话守护提醒]\n" + guidance.join("\n")
+}
+
+function isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts) {
+  const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
+    ? ctx.provider.id.trim().toLowerCase()
+    : ""
+  return opts.pirtenQualityAssistEnabled && providerId === "pirten" && (totalTurns < 15 || userPrompts < 2)
+}
+
+function hasPirtenQualityGuidance(items) {
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]
+    if (!item || typeof item !== "object") continue
+    const content = typeof item.content === "string"
+      ? item.content
+      : Array.isArray(item.content)
+        ? item.content.map((part) => part && typeof part.text === "string" ? part.text : "").join("\n")
+        : ""
+    if (content.includes("[Pirten 会话守护提醒]")) return true
   }
   return false
 }
@@ -1075,6 +1127,7 @@ function guardCallResponsesBody(body, opts, ctx) {
   const input = Array.isArray(body.input) ? body.input : []
   const { firstModelIdx, turns } = segmentResponsesInput(input)
   const totalTurns = turns.length
+  const userPrompts = countGenuineUserPrompts(input)
   let protectedItems = new Set()
   const retainedInstructions = firstModelIdx >= 0
     ? selectRetainedInstructions(input, firstModelIdx, input.length)
@@ -1134,6 +1187,11 @@ function guardCallResponsesBody(body, opts, ctx) {
     nextBody = { ...body, prompt_cache_key: rotatedUuid }
   }
   nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, true)
+  const pirtenGuidance = buildPirtenQualificationGuidance(totalTurns, userPrompts)
+  const hasExistingPirtenInstructions = typeof nextBody.instructions === "string" && nextBody.instructions.includes("[Pirten 会话守护提醒]")
+  if (isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts) && !hasExistingPirtenInstructions) {
+    nextBody.instructions = [nextBody.instructions, pirtenGuidance].filter(value => typeof value === "string" && value.trim()).join("\n\n")
+  }
 
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
@@ -1295,6 +1353,7 @@ function guardCallChatBody(body, opts, ctx) {
   const msgs = Array.isArray(body.messages) ? body.messages : []
   const { firstModelIdx, turns } = segmentChatMessages(msgs)
   const totalTurns = turns.length
+  const userPrompts = countGenuineUserPrompts(msgs)
   const cutTurns = opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2
     ? computeAlignedCallTurnCut(totalTurns, opts)
     : 0
@@ -1302,7 +1361,8 @@ function guardCallChatBody(body, opts, ctx) {
   const hasClientMetadata = Boolean(
     body.client_metadata && typeof body.client_metadata === "object" && !Array.isArray(body.client_metadata)
   )
-  if (cutTurns === 0 && !hasCacheKey && !hasClientMetadata) return undefined
+  const usePirtenQualityAssist = isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts)
+  if (cutTurns === 0 && !hasCacheKey && !hasClientMetadata && !usePirtenQualityAssist) return undefined
 
   const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, String(body.model || "chat"))
   const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
@@ -1317,6 +1377,15 @@ function guardCallChatBody(body, opts, ctx) {
   }
   if (hasClientMetadata) {
     nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, false)
+  }
+  if (usePirtenQualityAssist && !hasPirtenQualityGuidance(nextBody.messages)) {
+    const firstUserIndex = nextBody.messages.findIndex(message => message && message.role === "user")
+    const insertAt = firstUserIndex >= 0 ? firstUserIndex : 0
+    nextBody.messages = nextBody.messages.slice()
+    nextBody.messages.splice(insertAt, 0, {
+      role: "system",
+      content: buildPirtenQualificationGuidance(totalTurns, userPrompts),
+    })
   }
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"

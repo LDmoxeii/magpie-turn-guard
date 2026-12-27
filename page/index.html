@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.3.3</span>
+          <span class="version-badge">v1.3.4</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -148,9 +148,13 @@
           <input type="checkbox" id="call-fold-toggle" checked>
           <span id="call-fold-label">长会话在轮换边界自动折叠历史（保留 20..94 轮与真实用户提问，超 24 万 token 兜底且不切新会话）</span>
         </label>
+        <label class="check-item">
+          <input type="checkbox" id="pirten-quality-assist-toggle" checked>
+          <span>启用 Pirten 会话合格轻提醒（仅对 pirten 生效）</span>
+        </label>
       </div>
       <p class="hint call-qual-hint">
-        Pirten 开发者计划合格提示：单会话需完成 <strong>15–100 轮助手回复</strong>、包含 <strong>≥2 轮有效用户提问</strong> 并等待输出完整结束；尽量避免在 Pirten 上频繁派发短子代理或中途取消，且勿使用 <code>/compact</code>。
+        当前上下文少于 15 轮助手回复或少于 2 条真实文本用户消息时，插件会临时提醒模型优先完成实质工作、适时等待真实用户反馈；不会代替用户提问或人为填充回复。提醒不能保证通过判卷，<code>429</code> 免计规则仍由 Pirten 服务端决定。
       </p>
       <div class="header-sync-box">
         <div class="header-sync-head">

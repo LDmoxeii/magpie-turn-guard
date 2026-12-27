@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.3.3 · MIT License</span>
+          <span class="badge">v1.3.4 · MIT License</span>
         </div>
         <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -479,8 +479,13 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
             </tr>
             <tr>
               <td><code>callRotateTurns</code></td>
-              <td><code>60</code></td>
-              <td>按调用轮换的轮数步长（15–85 轮，推荐 50–70 轮），使每段稳定落在 15–100 轮合格区间并留足重试余量。</td>
+              <td><code>75</code></td>
+              <td>按调用轮换的轮数步长（15–85 轮，默认 75 轮）；依据供应商的单会话轮数和累计调用限制调整。插件不能保证会话满足有效用户提问或完整结束等判卷要求。</td>
+            </tr>
+            <tr>
+              <td><code>pirtenQualityAssistEnabled</code></td>
+              <td><code>true</code></td>
+              <td>仅对供应商 ID 为 <code>pirten</code> 的请求，在上下文少于 15 轮助手回复或少于 2 条真实文本用户消息时加入临时轻提醒；不伪造互动、不填充轮数，也不改变服务端判卷。</td>
             </tr>
             <tr>
               <td><code>callFoldEnabled</code></td>
@@ -549,10 +554,10 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.3.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.4.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>xingchi-turn-guard-v1.3.3.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>xingchi-turn-guard-v1.3.4.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">
@@ -593,10 +598,13 @@ git push -u origin main</code></pre>
         <p>Codex Desktop / CLI 会在 HTTP 请求头中透传原始会话 ID（如 <code>Session-Id</code>、<code>Thread-Id</code>、<code>X-Codex-Turn-Metadata</code> 等）。首次配置需执行一次 <code>./ctl.sh sync-headers pirten</code>（或在「百轮守护」面板的「按调用轮换」卡片内一键复制 <code>magpie provider set</code> 命令运行），让 Magpie 用轮换后的 <code>${threadId}</code> 覆写全部透传头。该设置支持热加载，无需重启 Magpie，旧会话直接重试即可恢复。</p>
 
         <h3>Q5：本地更新了插件代码，为什么 Magpie 桌面端「百轮守护」界面没看到变化？</h3>
-        <p>Magpie 后端会立即热重载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.3</code> 徽章与最新界面。</p>
+        <p>Magpie 后端会立即热重载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.4</code> 徽章与最新界面。</p>
 
         <h3>Q6：Pirten 开发者计划的「助手回复轮数不足 / 用户交互轮数不足 / 回复未完整结束」如何避免？</h3>
-        <p><code>v1.3.3</code> 将默认轮换间隔调至 75 轮，自动迁移 <code>v1.3.2</code> 的 60 轮默认值以减少健康会话产生短尾段；折叠时清理过期时间提醒与命令会话快照，并去重重复开发者指令。折叠点与轮换边界对齐且不再因折叠切换会话 ID，紧急 token 兜底锁定至少保留 15 轮并保护真实用户提问。日常使用建议：同一会话尽量包含不少于 2 轮有效用户提问并完成 15–100 轮回复，等待模型完整输出结束再关闭或重试（避免中途取消引发断流），且在 Pirten 上尽量减少仅跑几轮的短子代理并避免触发 <code>/compact</code>。</p>
+        <p><code>v1.3.4</code> 延续 <code>v1.3.3</code> 的 75 轮默认轮换与上下文保护，并增加仅针对 <code>pirten</code> 的临时轻提醒（<code>pirtenQualityAssistEnabled</code>，默认开启）：当上下文少于 15 轮助手回复或少于 2 条真实文本用户消息时，提醒模型在同一线程实质完成任务，并仅在有实际需要时等待用户澄清/验收。它不伪造用户互动、不要求凑轮数，也不能保证判卷通过。插件无法合并独立线程或更改 Pirten 对 <code>429</code> 的免计/评分逻辑。遇到限流后暂停连续/并行重试，待供应商恢复再继续。</p>
+
+        <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>
+        <p><code>429</code> 免计和中断记录归因由 Pirten 服务端判定，插件只在请求发出前调整会话标识与上下文，不能控制其评分。若服务端没有把某条紧邻断流的 429 关联到原会话，需由 Pirten 复核/修正；本地看到 429 并不自动证明该会话已按免计规则处理。遇到限流时避免连续重试或并行另开短会话，等待服务恢复后再继续。</p>
       </section>
 
       <footer>
