@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.3.5 · MIT License</span>
+          <span class="badge">v1.3.6 · MIT License</span>
         </div>
         <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -554,10 +554,10 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.5.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.6.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>xingchi-turn-guard-v1.3.5.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>xingchi-turn-guard-v1.3.6.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">
@@ -598,13 +598,13 @@ git push -u origin main</code></pre>
         <p>Codex Desktop / CLI 会在 HTTP 请求头中透传原始会话 ID（如 <code>Session-Id</code>、<code>Thread-Id</code>、<code>X-Codex-Turn-Metadata</code> 等）。首次配置需执行一次 <code>./ctl.sh sync-headers pirten</code>（或在「百轮守护」面板的「按调用轮换」卡片内一键复制 <code>magpie provider set</code> 命令运行），让 Magpie 用轮换后的 <code>${threadId}</code> 覆写全部透传头。该设置支持热加载，无需重启 Magpie，旧会话直接重试即可恢复。</p>
 
         <h3>Q5：本地更新了插件代码，为什么 Magpie 桌面端「百轮守护」界面没看到变化？</h3>
-        <p>Magpie 后端会立即热重载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.5</code> 徽章与最新界面。</p>
+        <p>Magpie 后端会立即热重载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.6</code> 徽章与最新界面。</p>
 
         <h3>Q6：Pirten 开发者计划的「助手回复轮数不足 / 用户交互轮数不足 / 回复未完整结束」如何避免？</h3>
-        <p><code>v1.3.5</code> 延续 <code>v1.3.4</code> 的 75 轮默认轮换与上下文保护，扩展仅针对 <code>pirten</code> 的轻提醒：允许使用子代理，但每个独立会话分别满足至少 2 轮有效用户互动与 15 轮助手/工具回复；不同子代理应负责不同模块，不要重复下发相同任务。插件不会伪造互动、凑轮数、自动删图或改变其他供应商。Pirten 仅支持 Responses 纯文本；遇到 429 时，若客户端显式设置过大的 <code>max_output_tokens</code>（如 128k），管理员建议尝试降到 8192 或 16384。遇到 502 不要热循环重试；涉及代码/上下文的安全误判应先脱敏再复核。群公告曾提及短会话豁免及后续按实际用量加权，但没有公布权重公式，插件不将短会话视作必然免计。管理员推荐的 <code>api.pirten.com</code> 高速线路由 Magpie 供应商配置管理，不由插件改写。</p>
+        <p><code>v1.3.6</code> 延续 <code>v1.3.5</code> 的 Pirten 专属子代理与会话提醒，更新 429 指引：按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 429 通常是短期并发/限流保护。先在 <code>/usage</code> 查看用量状态，稍等后重试；管理员称 14:21 已修过一轮额度预占异常。若持续每次立即 429，停止连续重试并保存报错截图供 Pirten 排查。插件不再建议仅因 429 就调低 <code>max_output_tokens</code>，也不能读取 <code>/usage</code> 或保证限流消失。其他规则保持不变：子代理可用但独立计分、避免重复任务；Pirten 仅支持 Responses 纯文本；遇到 502 不要热循环重试，安全误判申诉前先脱敏。</p>
 
         <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>
-        <p><code>429</code> 免计和中断记录归因由 Pirten 服务端判定，插件只在请求发出前调整会话标识与上下文，不能控制其评分。若服务端没有把某条紧邻断流的 429 关联到原会话，需由 Pirten 复核/修正；本地看到 429 并不自动证明该会话已按免计规则处理。遇到限流时避免连续重试或并行另开短会话，等待服务恢复后再继续。</p>
+        <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流保护，管理员称 14:21 已修过一轮 429 额度预占异常。先查看 <code>/usage</code>，稍等后重试；若持续每次立即 429，停止连续重试并贴报错截图供 Pirten 排查。插件无法读取 <code>/usage</code>、确认服务端限流状态或保证 429 是否计入通过率。</p>
       </section>
 
       <footer>
