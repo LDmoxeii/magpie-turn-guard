@@ -1123,6 +1123,21 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   return nextBody
 }
 
+// Codex can replace all visible turns with a compaction item. Scope the
+// rotation to that checkpoint so bucket zero cannot reuse the old session.
+function scopeCallSeedToCompaction(seed, input) {
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i]
+    if (!item || item.type !== "compaction") continue
+    // Responses clients can omit item IDs when resending the same input.
+    const key = typeof item.encrypted_content === "string" && item.encrypted_content || item.id
+    if (typeof key === "string" && key) {
+      return seed + "|compaction:" + hash32Avalanche(key, 0).toString(36) + "-" + hash32Avalanche(key, 1).toString(36)
+    }
+  }
+  return seed
+}
+
 function guardCallResponsesBody(body, opts, ctx) {
   const input = Array.isArray(body.input) ? body.input : []
   const { firstModelIdx, turns } = segmentResponsesInput(input)
@@ -1174,7 +1189,8 @@ function guardCallResponsesBody(body, opts, ctx) {
   }
 
   const fallbackKey = deriveResponsesCacheBase(body, firstModelIdx)
-  const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
+  const baseSeed = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
+  const seedKey = scopeCallSeedToCompaction(baseSeed, input)
   const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
   const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
   const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
