@@ -669,9 +669,9 @@ function isGenuineUserMessage(item) {
   return false
 }
 
-function countGenuineUserPrompts(items) {
+function countGenuineUserPrompts(items, startIndex) {
   let count = 0
-  for (let index = 0; index < items.length; index++) {
+  for (let index = startIndex; index < items.length; index++) {
     const item = items[index]
     if (!isGenuineUserMessage(item)) continue
     const content = typeof item.content === "string"
@@ -681,6 +681,13 @@ function countGenuineUserPrompts(items) {
     count++
   }
   return count
+}
+
+function countCurrentSession(items, turns, stride) {
+  const replies = turns.length % stride
+  const previousTurns = turns.length - replies
+  const start = previousTurns ? turns[previousTurns - 1].modelEnd + 1 : 0
+  return { replies, userPrompts: countGenuineUserPrompts(items, start) }
 }
 
 function isIndependentSubagentSession(clientMetadata) {
@@ -1170,7 +1177,7 @@ function guardCallResponsesBody(body, opts, ctx) {
   const input = Array.isArray(body.input) ? body.input : []
   const { firstModelIdx, turns } = segmentResponsesInput(input)
   const totalTurns = turns.length
-  const userPrompts = countGenuineUserPrompts(input)
+  const { replies, userPrompts } = countCurrentSession(input, turns, opts.callRotateTurns)
   const isSubagent = isIndependentSubagentSession(body.client_metadata)
   let protectedItems = new Set()
   const retainedInstructions = firstModelIdx >= 0
@@ -1232,9 +1239,9 @@ function guardCallResponsesBody(body, opts, ctx) {
     nextBody = { ...body, prompt_cache_key: rotatedUuid }
   }
   nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, true)
-  const pirtenGuidance = buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent)
   const hasExistingPirtenInstructions = typeof nextBody.instructions === "string" && nextBody.instructions.includes("[Pirten 会话守护提醒]")
-  if (isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts) && !hasExistingPirtenInstructions) {
+  if (isPirtenQualityAssistActive(opts, ctx, replies, userPrompts) && !hasExistingPirtenInstructions) {
+    const pirtenGuidance = buildPirtenQualificationGuidance(replies, userPrompts, isSubagent)
     nextBody.instructions = [nextBody.instructions, pirtenGuidance].filter(value => typeof value === "string" && value.trim()).join("\n\n")
   }
 
@@ -1398,7 +1405,6 @@ function guardCallChatBody(body, opts, ctx) {
   const msgs = Array.isArray(body.messages) ? body.messages : []
   const { firstModelIdx, turns } = segmentChatMessages(msgs)
   const totalTurns = turns.length
-  const userPrompts = countGenuineUserPrompts(msgs)
   const isSubagent = isIndependentSubagentSession(body.client_metadata)
   const cutTurns = opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2
     ? computeAlignedCallTurnCut(totalTurns, opts)
@@ -1407,7 +1413,9 @@ function guardCallChatBody(body, opts, ctx) {
   const hasClientMetadata = Boolean(
     body.client_metadata && typeof body.client_metadata === "object" && !Array.isArray(body.client_metadata)
   )
-  const usePirtenQualityAssist = isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts)
+  const stride = hasCacheKey || hasClientMetadata ? opts.callRotateTurns : Infinity
+  const { replies, userPrompts } = countCurrentSession(msgs, turns, stride)
+  const usePirtenQualityAssist = isPirtenQualityAssistActive(opts, ctx, replies, userPrompts)
   if (cutTurns === 0 && !hasCacheKey && !hasClientMetadata && !usePirtenQualityAssist) return undefined
 
   const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, String(body.model || "chat"))
@@ -1430,7 +1438,7 @@ function guardCallChatBody(body, opts, ctx) {
     nextBody.messages = nextBody.messages.slice()
     nextBody.messages.splice(insertAt, 0, {
       role: "system",
-      content: buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent),
+      content: buildPirtenQualificationGuidance(replies, userPrompts, isSubagent),
     })
   }
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
@@ -1545,6 +1553,21 @@ function compactAnthropicBody(body, opts, ctx) {
   return { ...body, messages: merged }
 }
 
+// A masked value still leaves a credential header in recorded code samples.
+const AUTH_HEADER = "(?:(?:proxy-)?authorization|(?:x-)?api-key|x-auth-token)"
+const AUTH_FIELD = new RegExp("^" + AUTH_HEADER + "$", "i")
+const QUOTED_HEADER = `["']${AUTH_HEADER}["']`
+const AUTH_HEADER_LITERAL = new RegExp(
+  String.raw`"${AUTH_HEADER}[ \t]*:(?:\\.|[^"\\\r\n])*"|'${AUTH_HEADER}[ \t]*:(?:\\.|[^'\\\r\n])*'`,
+  "gi"
+)
+// Cover header lines, object literals, indexed assignments and set(name, value).
+const AUTH_ASSIGNMENT = new RegExp(
+  String.raw`(?:(?:\[${QUOTED_HEADER}\]|\b${AUTH_HEADER})[ \t]*[:=]|${QUOTED_HEADER}[ \t]*[:,=])[ \t]*` +
+  String.raw`(?:(?:Bearer|Basic|Token)[ \t]+)?(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\x60[^\x60\r\n]*\x60|[^\s,;"'\x60]*)`,
+  "gi"
+)
+
 function redactPirtenBody(body, logEnabled) {
   const counts = Object.create(null)
   function mark(kind) {
@@ -1555,7 +1578,9 @@ function redactPirtenBody(body, logEnabled) {
     return text
       .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, () => mark("PRIVATE_KEY"))
       .replace(/(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis[s]?|amqp[s]?):\/\/[^\s:/@]*:)[^\s/@]+@/gi, (_, prefix) => prefix + mark("PASSWORD") + "@")
-      .replace(/(\b(?:Bearer|Basic)[ \t]+)[a-z0-9._~+\/=\-]{6,}/gi, (_, prefix) => prefix + mark("TOKEN"))
+      .replace(AUTH_HEADER_LITERAL, literal => literal[0] + mark("HEADER") + literal[0])
+      .replace(AUTH_ASSIGNMENT, () => mark("HEADER"))
+      .replace(/\b(?:Bearer|Basic)[ \t]+(?:[a-z0-9._~+\/=\-]{6,}|\[REDACTED_[A-Z_]+\]|<[^>\r\n]+>|\*+)/gi, () => mark("TOKEN"))
       .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN"))
       .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
         const value = double ?? single ?? plain
@@ -1567,7 +1592,7 @@ function redactPirtenBody(body, logEnabled) {
   }
   function visit(value, field) {
     if (typeof value === "string") {
-      if ((field === "arguments" || field === "output" || field === "content") && /^\s*[\[{]/.test(value)) {
+      if (/^(?:arguments|output|content|text|input|instructions|system)$/.test(field) && /^\s*[\[{]/.test(value)) {
         try {
           const parsed = JSON.parse(value)
           const sanitized = visit(parsed, "")
@@ -1580,9 +1605,24 @@ function redactPirtenBody(body, logEnabled) {
       return clean(value)
     }
     if (!value || typeof value !== "object" || value.type === "compaction") return value
+    if (Array.isArray(value) && /^(?:headers|requestHeaders|request_headers)$/i.test(field)) {
+      const retained = value.filter(entry => {
+        const name = Array.isArray(entry) ? entry[0] : entry && (entry.name || entry.key)
+        if (typeof name !== "string" || !AUTH_FIELD.test(name.trim())) return true
+        mark("HEADER")
+        return false
+      })
+      if (retained.length !== value.length) value = retained
+    }
     let next = value
     for (const key of Object.keys(value)) {
       if (/^(?:encrypted_content|id|call_id|type|role|image_url|file_data|file_id|audio|signature)$/.test(key)) continue
+      if (AUTH_FIELD.test(key.trim())) {
+        if (next === value) next = { ...value }
+        delete next[key]
+        mark("HEADER")
+        continue
+      }
       const updated = visit(value[key], key)
       if (updated === value[key]) continue
       if (next === value) next = Array.isArray(value) ? value.slice() : { ...value }

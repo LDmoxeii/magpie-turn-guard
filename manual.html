@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.3.10 · MIT License</span>
+          <span class="badge">v1.3.11 · MIT License</span>
         </div>
         <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -601,6 +601,8 @@ git push -u origin main</code></pre>
         <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.8</code> 徽章与最新界面。</p>
 
         <h3>Q6：Pirten 开发者计划的「助手回复轮数不足 / 用户交互轮数不足 / 回复未完整结束」如何避免？</h3>
+        <p>每个独立会话需有至少 2 次真实用户互动、15 轮助手回复，并等待回复完整结束。插件按当前轮换段估算轮数。若显示 11 轮，请在同一会话继续完成尚待处理的实际工作。</p>
+        <p>若显示「接口代码里有认证头」，请在「按调用轮换」中检查 Pirten 敏感信息自动脱敏开关。v1.3.11 会在发出的上下文副本中移除常见认证头，包括空值和占位凭据。已结算记录由 Pirten 管理。</p>
         <p><code>v1.3.8</code> 修复 Issue #6 中 Pirten 的 <code>invalid_vault_reference</code>：Pirten Responses 输入含 <code>type: "compaction"</code> 时，在任何轮数统计、历史折叠、会话 UUID、<code>client_metadata</code> 或 <code>prompt_cache_key</code> 改写之前原样透传。此类请求暂不执行本插件的压缩或轮换处理；不带 compaction 项的请求仍正常守护。其他供应商仍使用 <code>v1.3.7</code> 的压缩后会话区分修复。</p>
 
         <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>

@@ -5,6 +5,52 @@ import { onProvider } from "./turn-guard.middleware.js"
 const options = { providers: ["pirten", "other"], callProviders: ["pirten", "other"], logCompactions: false }
 const ctx = { provider: { id: "pirten" }, protocol: "responses", options }
 const sample = "synthetic-only-".repeat(3)
+
+test("Pirten omits complete credential headers from code, curl and history", () => {
+  const lines = [
+    "Authorization:",
+    "authorization: Bearer ",
+    "curl -H 'Authorization: Bearer [REDACTED_TOKEN]' -H 'Accept: text/plain' /ok",
+    'headers = {"Authorization": "Bearer <token>", "Accept": "text/plain"}',
+    "headers = {'X-API-Key': '', 'Accept': 'text/plain'}",
+    'headers.Authorization = "Basic ' + sample + '"',
+    'headers["Authorization"] = "Bearer " + token',
+    'headers.set("Authorization", "Bearer ' + sample + '")',
+    'curl -H "Authorization: " -H "Accept: text/plain" /ok',
+    'Proxy-Authorization: Basic ***',
+    'Authorization: Bearer $TOKEN',
+    'Authorization: Token ' + sample,
+    'X-Auth-Token: ' + sample,
+    'Bearer ' + sample,
+  ]
+  const input = [{ role: "user", content: [{ type: "input_text", text: lines.join("\n") }] }]
+  const result = onProvider({ input, instructions: "Authorization: Bearer " + sample }, ctx)
+  const text = result.input[0].content[0].text
+  assert.doesNotMatch(text + result.instructions, /authorization|bearer|basic|x-api-key|x-auth-token|synthetic-only/i)
+  assert.equal(text.split("\n").length, lines.length)
+  assert.ok(text.includes("-H 'Accept: text/plain' /ok"))
+  assert.ok(text.includes('-H "Accept: text/plain" /ok'))
+  assert.equal(text.match(/text\/plain/g).length, 4)
+  assert.equal(input[0].content[0].text, lines.join("\n"))
+})
+
+test("Pirten drops empty and masked header fields in nested tool data while preserving JSON", () => {
+  const headers = { Authorization: "", "X-Api-Key": null, "proxy-authorization": "Basic ***", Accept: "text/plain" }
+  const json = JSON.stringify({ headers, path: "/ok" })
+  const input = [
+    { type: "function_call", call_id: "a", arguments: json },
+    { type: "function_call_output", call_id: "a", output: { headers } },
+    { role: "user", content: [{ type: "input_text", text: json }] },
+  ]
+  const result = onProvider({ input, headers }, ctx)
+  const expected = { headers: { Accept: "text/plain" }, path: "/ok" }
+  assert.deepEqual(JSON.parse(result.input[0].arguments), expected)
+  assert.deepEqual(result.input[1].output.headers, expected.headers)
+  assert.deepEqual(JSON.parse(result.input[2].content[0].text), expected)
+  assert.equal(result.headers, headers)
+  assert.equal(headers.Authorization, "")
+})
+
 const body = {
   instructions: "OPENAI_API_KEY=sk-" + sample,
   input: [
@@ -14,6 +60,18 @@ const body = {
     { role: "assistant", content: "-----BEGIN RSA PRIVATE KEY-----\n" + sample + "\n-----END RSA PRIVATE KEY-----" },
   ],
 }
+
+test("Pirten handles header pairs and name/value lists without dropping other entries", () => {
+  const headers = [
+    ["Authorization", "Bearer "],
+    { name: "X-API-Key", value: sample },
+    { key: "Authorization", value: "" },
+    ["Accept", "text/plain"],
+  ]
+  const output = JSON.stringify({ headers })
+  const result = onProvider({ input: [{ type: "function_call_output", output }] }, ctx)
+  assert.deepEqual(JSON.parse(result.input[0].output), { headers: [["Accept", "text/plain"]] })
+})
 
 test("Structured tool output and mixed case key text are masked using local fixtures", () => {
   const output = JSON.stringify({ AWS_SECRET_ACCESS_KEY: sample, accessToken: sample, note: "sk-" + sample.toUpperCase(), count: 42 })

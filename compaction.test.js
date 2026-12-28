@@ -16,6 +16,23 @@ function session(input, providerContext = ctx) {
 const turn = [{ role: "user", content: "question" }, { role: "assistant", content: "answer" }]
 const history = n => Array(n).fill(turn).flat()
 
+test("Pirten qualification reminders count only the current rotation, before folding", () => {
+  const run = n => onProvider({ input: history(n), prompt_cache_key: "test-thread" }, {
+    ...ctx, options: { ...ctx.options, callFoldEnabled: true },
+  })
+  const first = run(11)
+  assert.match(first.instructions, /若当前任务仍有实质工作/)
+  assert.equal(first.prompt_cache_key, run(15).prompt_cache_key)
+  assert.equal(run(74).instructions, undefined)
+  const rotated = run(75)
+  assert.notEqual(first.prompt_cache_key, rotated.prompt_cache_key)
+  assert.match(rotated.instructions, /若任务确实需要进一步澄清/)
+  assert.match(run(86).instructions, /若当前任务仍有实质工作/)
+  assert.equal(rotated.prompt_cache_key, run(89).prompt_cache_key)
+  assert.equal(run(90).instructions, undefined)
+  assert.match(run(161).instructions, /若当前任务仍有实质工作/)
+})
+
 test("Responses compaction starts a distinct session for non-Pirten call providers", () => {
   const otherProviderContext = {
     ...ctx,
