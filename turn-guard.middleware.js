@@ -16,6 +16,8 @@ const DEFAULT_OPTIONS = {
   callRotateMinutes: 0,
   callRotateTurns: 75,
   pirtenQualityAssistEnabled: true,
+  pirtenRedactionEnabled: true,
+  pirtenOutputLimitEnabled: true,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -283,6 +285,8 @@ function resolveOptions(raw) {
     callRotateMinutes,
     callRotateTurns,
     pirtenQualityAssistEnabled: src.pirtenQualityAssistEnabled !== false,
+    pirtenRedactionEnabled: src.pirtenRedactionEnabled !== false,
+    pirtenOutputLimitEnabled: src.pirtenOutputLimitEnabled !== false,
     callFoldEnabled: src.callFoldEnabled !== false,
     callFoldMaxTurns,
     callFoldKeepTurns,
@@ -1541,6 +1545,64 @@ function compactAnthropicBody(body, opts, ctx) {
   return { ...body, messages: merged }
 }
 
+function redactPirtenBody(body, logEnabled) {
+  const counts = Object.create(null)
+  function mark(kind) {
+    counts[kind] = (counts[kind] || 0) + 1
+    return "[REDACTED_" + kind + "]"
+  }
+  function clean(text) {
+    return text
+      .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, () => mark("PRIVATE_KEY"))
+      .replace(/(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis[s]?|amqp[s]?):\/\/[^\s:/@]*:)[^\s/@]+@/gi, (_, prefix) => prefix + mark("PASSWORD") + "@")
+      .replace(/(\b(?:Bearer|Basic)[ \t]+)[a-z0-9._~+\/=\-]{6,}/gi, (_, prefix) => prefix + mark("TOKEN"))
+      .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN"))
+      .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
+        const value = double ?? single ?? plain
+        if (!value || /^(?:\[REDACTED_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value)) return match
+        const quote = double !== undefined ? '"' : single !== undefined ? "'" : ""
+        const kind = /pass|pwd/i.test(prefix) ? "PASSWORD" : /api[_-]?key/i.test(prefix) ? "API_KEY" : "TOKEN"
+        return prefix + quote + mark(kind) + quote
+      })
+  }
+  function visit(value, field) {
+    if (typeof value === "string") {
+      if ((field === "arguments" || field === "output" || field === "content") && /^\s*[\[{]/.test(value)) {
+        try {
+          const parsed = JSON.parse(value)
+          const sanitized = visit(parsed, "")
+          return sanitized === parsed ? value : JSON.stringify(sanitized)
+        } catch {}
+      }
+      if (value && /(?:^|[_-])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|pwd|secret(?:[_-]?access[_-]?key)?|private[_-]?key)$/i.test(field)) {
+        return mark(/pass|pwd/i.test(field) ? "PASSWORD" : /private/i.test(field) ? "PRIVATE_KEY" : /api/i.test(field) ? "API_KEY" : "TOKEN")
+      }
+      return clean(value)
+    }
+    if (!value || typeof value !== "object" || value.type === "compaction") return value
+    let next = value
+    for (const key of Object.keys(value)) {
+      if (/^(?:encrypted_content|id|call_id|type|role|image_url|file_data|file_id|audio|signature)$/.test(key)) continue
+      const updated = visit(value[key], key)
+      if (updated === value[key]) continue
+      if (next === value) next = Array.isArray(value) ? value.slice() : { ...value }
+      Object.defineProperty(next, key, { value: updated, writable: true, enumerable: true, configurable: true })
+    }
+    return next
+  }
+  let result = body
+  for (const field of ["instructions", "input", "messages", "system"]) {
+    const updated = visit(body[field], field)
+    if (updated === body[field]) continue
+    if (result === body) result = { ...body }
+    result[field] = updated
+  }
+  if (result !== body && logEnabled && typeof console !== "undefined") {
+    console.log("[xingchi-turn-guard] pirten redacted: " + JSON.stringify(counts))
+  }
+  return result
+}
+
 export function onProvider(body, ctx) {
   if (!body || typeof body !== "object") return undefined
   if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined
@@ -1567,10 +1629,21 @@ export function onProvider(body, ctx) {
     return undefined
   }
 
+  const sanitized = providerId === "pirten" && opts.pirtenRedactionEnabled
+    ? redactPirtenBody(body, opts.logCompactions)
+    : body
+  return applyPolicy(sanitized, ctx, opts, protocol, policy, providerId) ?? (sanitized !== body ? sanitized : undefined)
+}
+
+function applyPolicy(body, ctx, opts, protocol, policy, providerId) {
   if (policy === "call") {
     opts.mode = "checkpoint"
     if (protocol === "responses" || Array.isArray(body.input)) {
-      return guardCallResponsesBody(body, opts, ctx)
+      const result = guardCallResponsesBody(body, opts, ctx)
+      if (providerId === "pirten" && opts.pirtenOutputLimitEnabled && (!protocol || protocol === "responses")) {
+        result.max_output_tokens = 65535
+      }
+      return result
     }
     if (protocol === "chat" || Array.isArray(body.messages)) {
       return guardCallChatBody(body, opts, ctx)

@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.3.8 · MIT License</span>
+          <span class="badge">v1.3.10 · MIT License</span>
         </div>
         <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -605,6 +605,8 @@ git push -u origin main</code></pre>
 
         <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>
         <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流保护，管理员称 14:21 已修过一轮 429 额度预占异常。先查看 <code>/usage</code>，稍等后重试；若持续每次立即 429，停止连续重试并贴报错截图供 Pirten 排查。插件无法读取 <code>/usage</code>、确认服务端限流状态或保证 429 是否计入通过率。</p>
+        <h3>Q8：Pirten 提示 max_output_tokens 怎么办？</h3>
+        <p>在「按调用轮换」中检查 Pirten 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求仍透传。实际输出受上游限制，长任务可分段继续。</p>
       </section>
 
       <footer>

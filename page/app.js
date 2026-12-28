@@ -15,6 +15,8 @@ const DEFAULTS = {
   callRotateMinutes: 0,
   callRotateTurns: 75,
   pirtenQualityAssistEnabled: true,
+  pirtenRedactionEnabled: true,
+  pirtenOutputLimitEnabled: true,
   callFoldEnabled: true,
   callFoldMaxTurns: 80,
   callFoldKeepTurns: 20,
@@ -425,6 +427,8 @@ function fillForm(raw) {
   document.getElementById("call-rotate-minutes").value = o.callRotateMinutes
   document.getElementById("call-rotate-turns").value = o.callRotateTurns
   document.getElementById("pirten-quality-assist-toggle").checked = o.pirtenQualityAssistEnabled !== false
+  document.getElementById("pirten-redaction-toggle").checked = o.pirtenRedactionEnabled !== false
+  document.getElementById("pirten-output-limit-toggle").checked = o.pirtenOutputLimitEnabled !== false
   document.getElementById("call-fold-toggle").checked = o.callFoldEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
   document.getElementById("log-compactions").checked = o.logCompactions !== false
@@ -501,6 +505,8 @@ function collectForm() {
     callRotateMinutes,
     callRotateTurns,
     pirtenQualityAssistEnabled: document.getElementById("pirten-quality-assist-toggle").checked,
+    pirtenRedactionEnabled: document.getElementById("pirten-redaction-toggle").checked,
+    pirtenOutputLimitEnabled: document.getElementById("pirten-output-limit-toggle").checked,
     callFoldEnabled: document.getElementById("call-fold-toggle").checked,
     callFoldMaxTurns: currentCallFoldMaxTurns,
     callFoldKeepTurns: currentCallFoldKeepTurns,
@@ -724,6 +730,12 @@ async function init() {
     scheduleSave({ immediate: true })
   })
   document.getElementById("call-fold-toggle").addEventListener("change", () => {
+    scheduleSave({ immediate: true })
+  })
+  document.getElementById("pirten-redaction-toggle").addEventListener("change", () => {
+    scheduleSave({ immediate: true })
+  })
+  document.getElementById("pirten-output-limit-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
   document.getElementById("pirten-quality-assist-toggle").addEventListener("change", () => {

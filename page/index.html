@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.3.8</span>
+          <span class="version-badge">v1.3.10</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -152,9 +152,17 @@
           <input type="checkbox" id="pirten-quality-assist-toggle" checked>
           <span>启用 Pirten 会话合格轻提醒（仅对 pirten 生效）</span>
         </label>
+        <label class="check-item">
+          <input type="checkbox" id="pirten-redaction-toggle" checked>
+          <span>Pirten 敏感信息自动脱敏（仅 pirten，所有策略；含原生压缩标记的请求除外）</span>
+        </label>
+        <label class="check-item">
+          <input type="checkbox" id="pirten-output-limit-toggle" checked>
+          <span>Pirten Responses 最大输出固定为 65,535 tokens（覆盖客户端设置，含压缩标记的请求除外）</span>
+        </label>
       </div>
       <p class="hint call-qual-hint">
-        Pirten 管理员确认允许使用子代理，但每个独立会话各自需要至少 2 轮真实用户互动和 15 轮助手/工具回复；子代理应分工负责不同完整模块，避免重复任务或短小零碎调用。轻提醒只按当前请求中可见的文本用户消息与助手回复段估算，不能确认服务端计分或代替用户互动，也不会要求凑轮数。Pirten 仅支持 Responses 纯文本；不要向它发送图片。若出现额度提示或 429，按管理员最新回复，通常是短期并发/限流保护，不代表按固定金额扣费；可先让用户查看 Pirten 的 <code>/usage</code>、稍等后重试。若持续每次立即 429，停止连续重试并请用户提供报错截图。管理员称已于 14:21 修复一轮额度预占异常，但插件不据此保证所有 429 均已消失，也不自动调整输出上限。
+        Pirten 管理员确认允许使用子代理，但每个独立会话各自需要至少 2 轮真实用户互动和 15 轮助手/工具回复；子代理应分工负责不同完整模块，避免重复任务或短小零碎调用。轻提醒只按当前请求中可见的文本用户消息与助手回复段估算，不能确认服务端计分或代替用户互动，也不会要求凑轮数。Pirten 仅支持 Responses 纯文本；不要向它发送图片。若出现额度提示或 429，按管理员最新回复，通常是短期并发/限流保护，不代表按固定金额扣费；可先让用户查看 Pirten 的 <code>/usage</code>、稍等后重试。若持续每次立即 429，停止连续重试并请用户提供报错截图。管理员称已于 14:21 修复一轮额度预占异常，但插件不据此保证所有 429 均已消失，输出上限设置不用于处理 429。
       </p>
       <div class="header-sync-box">
         <div class="header-sync-head">

@@ -90,3 +90,30 @@ test("ID-only compaction still scopes other providers and reasoning items do not
 test("Pirten requests without compaction still rotate by call count", () => {
   assert.notEqual(session(history(75)), session(history(74)))
 })
+
+test("Pirten sets the Responses output budget without modifying client input", () => {
+  for (const limit of [undefined, 4096, 65535, 100000]) {
+    const body = { input: turn, stream: true }
+    if (limit !== undefined) body.max_output_tokens = limit
+    const original = structuredClone(body)
+    const result = onProvider(body, ctx)
+    assert.equal(result.max_output_tokens, 65535)
+    assert.equal(result.stream, true)
+    assert.deepEqual(body, original)
+  }
+})
+
+test("Output override respects opt-out, provider, protocol and compaction boundaries", () => {
+  const body = { input: turn, max_output_tokens: 1024, prompt_cache_key: "test-thread" }
+  const other = { ...ctx, provider: { id: "pirten-other" },
+    options: { ...ctx.options, providers: ["pirten-other"], callProviders: ["pirten-other"] } }
+  assert.equal(onProvider(body, other).max_output_tokens, 1024)
+  const off = { ...ctx, options: { ...ctx.options, pirtenOutputLimitEnabled: false } }
+  assert.equal(onProvider(body, off).max_output_tokens, 1024)
+  assert.equal(onProvider(body, { ...ctx, path: "/v1/responses/compact" }), undefined)
+  assert.equal(onProvider({ ...body, input: [{ type: "compaction" }] }, ctx), undefined)
+  const chat = { messages: turn, prompt_cache_key: "test-thread", max_tokens: 1000 }
+  const result = onProvider(chat, { ...ctx, protocol: "chat" })
+  assert.equal(result.max_output_tokens, undefined)
+  assert.equal(result.max_tokens, 1000)
+})
