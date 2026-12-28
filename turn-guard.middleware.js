@@ -1059,6 +1059,10 @@ function segmentResponsesInput(input) {
   return { firstModelIdx, turns }
 }
 
+function hasResponsesCompaction(input) {
+  return Array.isArray(input) && input.some((item) => item && item.type === "compaction")
+}
+
 function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, digestEpoch, opts, retainedInstructions) {
   const totalTurns = turns.length
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
@@ -1548,6 +1552,20 @@ export function onProvider(body, ctx) {
   if (policy === "token" && !opts.openMindsEnabled) return undefined
   if (policy === "call" && !opts.callGuardEnabled) return undefined
   if (policy === "turn" && !opts.turnGuardEnabled) return undefined
+
+  const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
+    ? ctx.provider.id.trim().toLowerCase()
+    : ""
+  if (
+    providerId === "pirten" &&
+    (protocol === "responses" || Array.isArray(body.input)) &&
+    hasResponsesCompaction(body.input)
+  ) {
+    if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
+      console.log("[xingchi-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
+    }
+    return undefined
+  }
 
   if (policy === "call") {
     opts.mode = "checkpoint"

@@ -7,8 +7,8 @@ const ctx = {
   options: { providers: ["pirten"], callProviders: ["pirten"], callRotateTurns: 75,
     callRotateMinutes: 0, callFoldEnabled: false, logCompactions: false },
 }
-function session(input) {
-  const result = onProvider({ prompt_cache_key: "test-thread", input }, ctx)
+function session(input, providerContext = ctx) {
+  const result = onProvider({ prompt_cache_key: "test-thread", input }, providerContext)
   assert.equal(result.client_metadata.session_id, result.prompt_cache_key)
   assert.equal(result.client_metadata.thread_id, result.prompt_cache_key)
   return result.prompt_cache_key
@@ -16,20 +16,77 @@ function session(input) {
 const turn = [{ role: "user", content: "question" }, { role: "assistant", content: "answer" }]
 const history = n => Array(n).fill(turn).flat()
 
-test("Responses compaction starts a distinct session even when visible turns reset", () => {
+test("Responses compaction starts a distinct session for non-Pirten call providers", () => {
+  const otherProviderContext = {
+    ...ctx,
+    provider: { id: "other-call-provider" },
+    options: { ...ctx.options, providers: ["other-call-provider"], callProviders: ["other-call-provider"] },
+  }
   const marker = { type: "compaction", encrypted_content: "summary-a" }
-  const after = session([marker])
-  assert.notEqual(after, session(history(70)))
-  assert.equal(after, session([{ ...marker, id: "optional" }, ...history(74)]))
-  assert.notEqual(after, session([marker, ...history(75)]))
+  const after = session([marker], otherProviderContext)
+  assert.notEqual(after, session(history(70), otherProviderContext))
+  assert.equal(after, session([{ ...marker, id: "optional" }, ...history(74)], otherProviderContext))
+  assert.notEqual(after, session([marker, ...history(75)], otherProviderContext))
   const next = { ...marker, encrypted_content: "summary-b" }
-  assert.notEqual(after, session([marker, next]))
-  assert.equal(session([next]), session([marker, next]))
+  assert.notEqual(after, session([marker, next], otherProviderContext))
+  assert.equal(session([next], otherProviderContext), session([marker, next], otherProviderContext))
 })
 
-test("ID-only markers work and ordinary reasoning items do not rotate sessions", () => {
+test("Pirten compaction requests pass through without mutating vault references", () => {
+  const body = {
+    model: "gpt-6.3-astra",
+    prompt_cache_key: "pirten-thread-id",
+    client_metadata: {
+      session_id: "pirten-thread-id",
+      thread_id: "pirten-thread-id",
+      "x-codex-turn-metadata": JSON.stringify({ session_id: "pirten-thread-id", thread_id: "pirten-thread-id" }),
+    },
+    input: [
+      { type: "compaction", id: "cmp_1", encrypted_content: "vault-reference" },
+      ...history(75),
+    ],
+  }
+  const original = structuredClone(body)
+  assert.equal(onProvider(body, ctx), undefined)
+  assert.deepEqual(body, original)
+})
+
+test("ID-only compaction requests also pass through for Pirten", () => {
   const marker = { type: "compaction", id: "summary-id" }
-  assert.notEqual(session([marker]), session([]))
-  assert.equal(session([marker]), session([marker, { type: "reasoning", encrypted_content: "other" }]))
-  assert.equal(session([]), session([{ type: "compaction" }]))
+  const body = { prompt_cache_key: "pirten-thread-id", input: [marker] }
+  assert.equal(onProvider(body, ctx), undefined)
+  assert.deepEqual(body, { prompt_cache_key: "pirten-thread-id", input: [marker] })
+})
+
+test("Pirten compaction requests bypass non-call strategies too", () => {
+  const turnGuardContext = {
+    ...ctx,
+    options: { ...ctx.options, callProviders: [], maxTurns: 20 },
+  }
+  const body = {
+    prompt_cache_key: "pirten-thread-id",
+    input: [{ type: "compaction", encrypted_content: "vault-reference" }, ...history(30)],
+  }
+  const original = structuredClone(body)
+  assert.equal(onProvider(body, turnGuardContext), undefined)
+  assert.deepEqual(body, original)
+})
+
+test("ID-only compaction still scopes other providers and reasoning items do not", () => {
+  const otherProviderContext = {
+    ...ctx,
+    provider: { id: "other-call-provider" },
+    options: { ...ctx.options, providers: ["other-call-provider"], callProviders: ["other-call-provider"] },
+  }
+  const marker = { type: "compaction", id: "summary-id" }
+  assert.notEqual(session([marker], otherProviderContext), session([], otherProviderContext))
+  assert.equal(
+    session([marker], otherProviderContext),
+    session([marker, { type: "reasoning", encrypted_content: "other" }], otherProviderContext),
+  )
+  assert.equal(session([], otherProviderContext), session([{ type: "compaction" }], otherProviderContext))
+})
+
+test("Pirten requests without compaction still rotate by call count", () => {
+  assert.notEqual(session(history(75)), session(history(74)))
 })
