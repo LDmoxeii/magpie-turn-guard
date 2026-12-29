@@ -1,6 +1,6 @@
 {
   "name": "magpie-turn-guard",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "main": "./server.js",
   "description": "Magpie gateway middleware with per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
   "type": "module",
@@ -57,6 +57,8 @@
       "openMindsEnabled": true,
       "pirtenGuardEnabled": true,
       "pirtenAutoEnabled": false,
+      "pirtenDesktop": false,
+      "pirtenDesktopAuto": false,
       "pirtenAutoProject": "",
       "mode": "checkpoint",
       "maxTurns": 85,

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from urllib.parse import quote, urlencode
 
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
@@ -37,26 +38,33 @@ def completed_session(path, project, modified):
         provider = meta.get("model_provider")
         if provider not in ("pirten", "magpie"):
             return None
-        active = model = result = None
+        active = model = effort = result = None
+        context_ready = False
         for line in stream:
             if not line.endswith(b"\n"):
                 return None
             record = json.loads(line)
             data = record.get("payload") or {}
             if record.get("type") == "turn_context":
-                if data.get("cwd") != str(project) or not route(provider, data.get("model")):
-                    return None
-                if model and model != data["model"]:
-                    return None
-                if data.get("turn_id") == active:
-                    model = data["model"]
-                    context_ready = True
+                if not active or data.get("turn_id") != active:
+                    continue
+                if (data.get("cwd") != str(project) or not route(provider, data.get("model"))
+                        or (model and model != data["model"])):
+                    active = None
+                    continue
+                model = data["model"]
+                level = data.get("effort")
+                if level in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
+                    effort = level
+                context_ready = True
                 continue
             if record.get("type") != "event_msg":
                 continue
             kind = data.get("type")
             if kind == "task_started":
                 result = None
+                model = None
+                effort = None
                 active = data.get("turn_id")
                 started = timestamp(record)
                 context_ready = False
@@ -68,7 +76,7 @@ def completed_session(path, project, modified):
                 if (context_ready and model and started <= modified <= timestamp(record)
                         and "HANDOFF.md" in message and "新开" in message
                         and "交接点" in message and "继续执行" in message):
-                    result = (provider, model)
+                    result = (provider, model, effort)
         return result
 
 
@@ -82,21 +90,50 @@ def handoff(path):
     return path.stat().st_mtime, hashlib.sha256(content).hexdigest()
 
 
-def launch(binary, project, provider, model, managed=False):
+def open_desktop(project, model):
+    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + PROMPT
+    query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
+    subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=10, check=True)
+    print("已请求打开 Codex 桌面新对话，请核对项目和 Pirten 模型后发送。", flush=True)
+
+
+def show_thread(thread_id):
+    if not isinstance(thread_id, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", thread_id):
+        print("会话 ID 无效，未打开桌面。请勿重复发送。", flush=True)
+        return
+    try:
+        subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/" + thread_id],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
+
+
+def launch(binary, project, provider, model, effort=None, managed=False, show=False):
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
-               "--model", model, "--json", PROMPT]
+               "--model", model, "--json"]
+    if effort:
+        command.extend(["--effort", effort])
+    command.append(PROMPT)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                           stderr=subprocess.DEVNULL if managed else None) as process:
         completed = False
+        thread_id = None
         for line in process.stdout:
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
-            if event.get("type") == "thread.started":
-                print("新会话", event.get("thread_id"), flush=True)
+            if event.get("type") == "thread.started" and not thread_id:
+                thread_id = event.get("thread_id")
+                print("新会话", thread_id, flush=True)
+            elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
+                show = False
+                show_thread(thread_id)
             elif event.get("type") == "item.completed":
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
@@ -111,7 +148,7 @@ def disconnected(timeout):
     return bool(select.select([sys.stdin], [], [], timeout)[0])
 
 
-def watch(project, home, binary, managed=False):
+def watch(project, home, binary, managed=False, desktop=False, show=False):
     sessions = home / "sessions"
     if not managed and not sessions.is_dir():
         raise SystemExit("找不到本地 Codex 会话目录。")
@@ -182,11 +219,22 @@ def watch(project, home, binary, managed=False):
             lock.write(digest)
             lock.flush()
             os.fsync(lock.fileno())
+            if desktop:
+                previous = current
+                try:
+                    open_desktop(project, candidates[0][1])
+                except (OSError, subprocess.SubprocessError):
+                    print("无法打开 Codex 桌面，请在项目中新建对话并发送「阅读 HANDOFF.md 继续执行」。", flush=True)
+                    if not managed:
+                        sys.exit(1)
+                if not managed:
+                    return
+                continue
             if not managed:
-                return launch(binary, project, *candidates[0])
+                return launch(binary, project, *candidates[0], show=show)
             previous = current
             try:
-                launch(binary, project, *candidates[0], managed=True)
+                launch(binary, project, *candidates[0], managed=True, show=show)
                 print('续跑结束，继续等待新交接。')
             except (SystemExit, OSError):
                 print('续跑失败，请在 Codex 检查会话。')
@@ -198,15 +246,21 @@ if __name__ == "__main__":
     parser.add_argument("project", nargs="?", default=".")
     parser.add_argument("--prompt-project", action="store_true")
     parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
+    mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
     args = parser.parse_args()
     directory = input("请输入需要续跑的项目根目录：").strip() if args.prompt_project else args.project
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
         parser.error("项目目录无效")
     binary = shutil.which("codex")
-    if not binary:
+    if (args.desktop or args.show_thread) and sys.platform != "darwin":
+        print("桌面交接需要 macOS。")
+        sys.exit(1)
+    if not binary and not args.desktop:
         parser.error("请先安装 Codex CLI 并加入 PATH")
     try:
-        watch(project, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), binary, args.managed)
+        watch(project, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), binary, args.managed, args.desktop, args.show_thread)
     except KeyboardInterrupt:
         sys.exit(130)

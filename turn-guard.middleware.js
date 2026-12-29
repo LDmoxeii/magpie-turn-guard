@@ -1034,6 +1034,34 @@ function logPirtenHandoffReminder(body, protocol, opts) {
   }
 }
 
+const restrictiveLicense = /\b(?:SPDX-License-Identifier\s*:\s*[^\r\n]{0,120}\b(?:A|L)?GPL[-\d]|GNU\s+(?:Affero\s+|Lesser\s+)?General Public License\b)|(?:^|[\r\n])\s*(?:#|\/\/+|\/\*+|\*)?\s*(?:proprietary and confidential|confidential and proprietary)\b/i
+const rightsNotice = /(?:copyright\s*(?:\(c\)|©)?\s*\d{4}|©\s*\d{4}|版权所有)/i
+const restrictedUse = /all rights reserved|未经.{0,25}(?:授权|许可|同意).{0,25}(?:不得|禁止)|禁止转载|保留所有权利/i
+
+function hasRightsRisk(value, depth = 0) {
+  if (typeof value === "string") {
+    return restrictiveLicense.test(value) || (rightsNotice.test(value) && restrictedUse.test(value))
+  }
+  if (!value || typeof value !== "object" || depth > 24) return false
+  if (Array.isArray(value)) return value.some(item => hasRightsRisk(item, depth + 1))
+  if (value.type === "reasoning" || value.type === "compaction") return false
+  for (const key of Object.keys(value)) {
+    if (key === "encrypted_content" || key === "signature" || key === "image_url") continue
+    if (hasRightsRisk(value[key], depth + 1)) return true
+  }
+  return false
+}
+
+export function onRequest(body, ctx) {
+  if (!body || typeof body.model !== "string" || !/^pirten\//i.test(body.model) ||
+      !ctx || typeof ctx.reject !== "function" || /\/compact\/?$/.test(ctx.path || "")) return
+  const opts = resolveOptions(ctx.options)
+  if (!opts.pirtenGuardEnabled || !matchesProvider({ provider: { id: "pirten" } }, opts)) return
+  if (hasRightsRisk(body.input) || hasRightsRisk(body.messages) || hasRightsRisk(body.instructions) || hasRightsRisk(body.system)) {
+    return ctx.reject(403, "百轮守护：发现需核实授权的内容，本次请求未发送至 Pirten。请在本机核对来源和商业转许可权，不要删除版权声明；仅使用有权提交的材料。")
+  }
+}
+
 export function onProvider(body, ctx) {
   if (!body || typeof body !== "object") return undefined
   if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined

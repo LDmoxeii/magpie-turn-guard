@@ -26,15 +26,17 @@ function selectedProjects(options) {
   return selected
 }
 
-function startWatcher(project, label) {
+function startWatcher(project, label, desktop) {
   const extra = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', join(homedir(), '.local/bin'),
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS', '/Applications/Codex.app/Contents/Resources']
   const script = fileURLToPath(new URL('./pirten-auto.py', import.meta.url))
-  const child = spawn('python3', ['-I', '-u', script, '--managed', project], {
+  const args = ['-I', '-u', script, '--managed']
+  if (desktop) args.push(desktop)
+  const child = spawn('python3', [...args, project], {
     cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  const entry = { child, label }
+  const entry = { child, label, desktop }
   watchers.set(project, entry)
   child.stdout.on('data', chunk => console.log(entry.label, chunk.toString().trim()))
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
@@ -46,8 +48,9 @@ function startWatcher(project, label) {
 
 export default async function turnGuard(input, options = {}) {
   const selected = selectedProjects(options)
+  const desktop = options?.pirtenDesktop !== true ? null : options.pirtenDesktopAuto === true ? '--show-thread' : '--desktop'
   for (const [project, entry] of watchers) {
-    if (selected.has(project)) {
+    if (selected.has(project) && entry.desktop === desktop) {
       entry.label = selected.get(project)
     } else {
       watchers.delete(project)
@@ -55,7 +58,7 @@ export default async function turnGuard(input, options = {}) {
     }
   }
   for (const [project, label] of selected) {
-    if (!watchers.has(project)) startWatcher(project, label)
+    if (!watchers.has(project)) startWatcher(project, label, desktop)
   }
   return {}
 }

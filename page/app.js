@@ -4,6 +4,8 @@ const DEFAULTS = {
   openMindsEnabled: true,
   pirtenGuardEnabled: true,
   pirtenAutoEnabled: false,
+  pirtenDesktop: false,
+  pirtenDesktopAuto: false,
   pirtenAutoProject: "",
   tokenProviders: ["openminds"],
   mode: "checkpoint",
@@ -323,6 +325,10 @@ function fillForm(raw) {
   document.getElementById("pirten-guard-toggle").checked = pirtenGuardEnabled
   document.getElementById("pirten-project").value = o.pirtenAutoProject || ""
   document.getElementById("pirten-auto").checked = o.pirtenAutoEnabled === true
+  document.getElementById("pirten-desktop").checked = o.pirtenDesktop === true
+  const desktopAuto = document.getElementById("pirten-desktop-auto")
+  desktopAuto.disabled = o.pirtenDesktop !== true
+  desktopAuto.checked = !desktopAuto.disabled && o.pirtenDesktopAuto === true
   document.getElementById("pirten-redaction-toggle").checked = o.pirtenRedactionEnabled !== false
   document.getElementById("pirten-output-limit-toggle").checked = o.pirtenOutputLimitEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
@@ -367,6 +373,8 @@ function collectForm() {
     turnGuardEnabled: document.getElementById("turn-guard-toggle").checked,
     pirtenGuardEnabled: document.getElementById("pirten-guard-toggle").checked,
     pirtenAutoEnabled: document.getElementById("pirten-auto").checked,
+    pirtenDesktop: document.getElementById("pirten-desktop").checked,
+    pirtenDesktopAuto: document.getElementById("pirten-desktop-auto").checked,
     pirtenAutoProject: document.getElementById("pirten-project").value.trim(),
     mode,
     maxTurns,
@@ -683,6 +691,13 @@ async function init() {
     scheduleSave({ immediate: true, reason: "reset", normalize: true })
   })
 
+  document.getElementById("pirten-desktop").addEventListener("change", event => {
+    const desktopAuto = document.getElementById("pirten-desktop-auto")
+    desktopAuto.disabled = !event.target.checked
+    if (desktopAuto.disabled) desktopAuto.checked = false
+    scheduleSave({ immediate: true })
+  })
+  document.getElementById("pirten-desktop-auto").addEventListener("change", () => scheduleSave({ immediate: true }))
   document.getElementById("pirten-auto").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })

@@ -1,6 +1,31 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { onProvider } from "./turn-guard.middleware.js"
+import { onProvider, onRequest } from "./turn-guard.middleware.js"
+
+test("Pirten preflight rejects restricted tool outputs without altering or disclosing them", () => {
+  for (const output of ["Copyright 2025 Example. All rights reserved.", "SPDX-License-Identifier: AGPL-3.0-only", "版权所有 未经授权不得转载", "// Proprietary and confidential"]) {
+    const request = { model: "pirten/model", input: [{ type: "custom_tool_call_output", output }] }
+    const original = structuredClone(request)
+    const context = { options: { providers: ["pirten"] }, reject: (status, message) => ({ status, message }) }
+    const rejection = onRequest(request, context)
+    assert.equal(rejection.status, 403)
+    assert.ok(!rejection.message.includes(output))
+    assert.deepEqual(request, original)
+    for (const model of ["openminds/model", "omniai/model", "model"]) {
+      assert.equal(onRequest({ ...request, model }, context), undefined)
+    }
+    for (const overrides of [{ enabled: false }, { pirtenGuardEnabled: false }, { providers: [] }]) {
+      assert.equal(onRequest(request, { ...context, options: { ...context.options, ...overrides } }), undefined)
+    }
+  }
+})
+
+test("Pirten preflight preserves ordinary text, license discussion and opaque data", () => {
+  const context = { options: { providers: ["pirten"] }, reject: () => assert.fail() }
+  const input = [{ role: "user", content: "比较 GPL 和 MIT；Copyright 2025 Example" },
+    { type: "reasoning", encrypted_content: "Copyright 2025 Example. All rights reserved." }]
+  onRequest({ model: "pirten/model", input }, context)
+})
 
 const options = { providers: ["pirten", "other"], logCompactions: false }
 const ctx = { provider: { id: "pirten" }, protocol: "responses", options }
