@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.4.1</span>
+          <span class="version-badge">v1.4.2</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -137,10 +137,10 @@
       </div>
       <div class="pirten-guide">
         <div class="field">
-          <label for="pirten-project">Codex 任务项目根目录（绝对路径）</label>
-          <input type="text" id="pirten-project" placeholder="/path/to/project" spellcheck="false">
+          <label for="pirten-project">Codex 项目根目录（每行一个绝对路径）</label>
+          <textarea id="pirten-project" rows="3" placeholder="/path/to/project-a&#10;/path/to/project-b" spellcheck="false"></textarea>
           <label class="check-item"><input type="checkbox" id="pirten-auto">由 Magpie 自动启动 Codex CLI 续跑</label>
-          <p class="hint">首次启用会在缺少规则时追加项目 AGENTS.md。允许插件核对本机 Codex 记录，在此项目的 Pirten 交接完成后启动可写工作区的 CLI 会话。仅限可信项目。关闭后可更换目录。</p>
+          <p class="hint">首次启用会在缺少规则时追加项目 AGENTS.md。允许插件核对本机 Codex 记录，在各项目的 Pirten 交接完成后启动可写工作区的 CLI 会话。仅限可信项目。关闭自动续跑后可编辑目录列表。</p>
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>

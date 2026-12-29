@@ -1,19 +1,32 @@
+import { realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-let watcher
+const watchers = new Map()
 
-export default async function turnGuard(input, options = {}) {
-  if (watcher) {
-    watcher.stdin.end()
-    watcher = undefined
-  }
-  const project = options?.pirtenAutoProject?.trim()
+function selectedProjects(options) {
+  const selected = new Map()
   if (options?.pirtenAutoEnabled !== true || options.enabled === false || options.mode === 'paused' ||
-      options.pirtenGuardEnabled === false || !options.providers?.some(id => ['pirten', '*'].includes(id.toLowerCase()))) return {}
-  if (!project || !isAbsolute(project)) throw new Error('请设置 Pirten 自动续跑项目的绝对路径')
+      options.pirtenGuardEnabled === false || !options.providers?.some(id => ['pirten', '*'].includes(id.trim().toLowerCase()))) return selected
+  const paths = typeof options.pirtenAutoProject === 'string' ? options.pirtenAutoProject.split(/\r?\n/) : []
+  paths.forEach((line, index) => {
+    const path = line.trim()
+    if (!path) return
+    const label = '[magpie-turn-guard] 项目行 ' + (index + 1)
+    try {
+      const project = isAbsolute(path) && realpathSync(path)
+      if (!project || project === '/') throw new Error('invalid path')
+      if (!selected.has(project)) selected.set(project, label)
+    } catch {
+      console.error(label, '目录无效，请填写可访问的绝对路径')
+    }
+  })
+  return selected
+}
+
+function startWatcher(project, label) {
   const extra = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', join(homedir(), '.local/bin'),
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS', '/Applications/Codex.app/Contents/Resources']
   const script = fileURLToPath(new URL('./pirten-auto.py', import.meta.url))
@@ -21,12 +34,28 @@ export default async function turnGuard(input, options = {}) {
     cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  watcher = child
-  child.stdout.on('data', chunk => console.log('[magpie-turn-guard]', chunk.toString().trim()))
-  child.on('error', () => console.error('[magpie-turn-guard] 启动失败，请检查 Python 3 和 Codex CLI'))
-  child.on('exit', code => {
-    if (watcher === child) watcher = undefined
-    if (code) console.error('[magpie-turn-guard] 自动续跑监听退出，请检查项目、交接规则和本机环境')
+  const entry = { child, label }
+  watchers.set(project, entry)
+  child.stdout.on('data', chunk => console.log(entry.label, chunk.toString().trim()))
+  child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
+  child.once('close', code => {
+    if (watchers.get(project) === entry) watchers.delete(project)
+    if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
   })
+}
+
+export default async function turnGuard(input, options = {}) {
+  const selected = selectedProjects(options)
+  for (const [project, entry] of watchers) {
+    if (selected.has(project)) {
+      entry.label = selected.get(project)
+    } else {
+      watchers.delete(project)
+      entry.child.stdin.end()
+    }
+  }
+  for (const [project, label] of selected) {
+    if (!watchers.has(project)) startWatcher(project, label)
+  }
   return {}
 }

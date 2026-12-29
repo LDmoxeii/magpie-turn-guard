@@ -294,12 +294,13 @@ function syncAutoUI() {
   const toggle = document.getElementById("pirten-auto")
   const selected = parseList(document.getElementById("providers-input").value).some(id => ["pirten", "*"].includes(id.toLowerCase()))
   const active = selected && document.getElementById("pirten-guard-toggle").checked && document.getElementById("enabled-toggle").checked
-  const valid = field.value.trim().startsWith("/") && field.value.trim() !== "/"
+  const paths = new Set(field.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean))
+  const valid = paths.size > 0 && Array.from(paths).every(path => path.startsWith("/") && !/^\/+$/.test(path))
   toggle.disabled = !toggle.checked && (!valid || !active)
   field.disabled = toggle.checked
   document.getElementById("pirten-auto-status").textContent = !active ? "请开启总开关和 Pirten 保护并选中 pirten。"
-    : !valid ? "请填写 macOS 或 Linux 项目绝对路径。"
-    : toggle.checked ? "保存后由插件宿主监听，启动结果见 magpie log。" : "需要 Python 3.9+ 和 Codex CLI。"
+    : !valid ? "请每行填写一个 macOS 或 Linux 项目绝对路径。"
+    : toggle.checked ? `已配置 ${paths.size} 个目录，实际启动结果见 magpie log。` : "需要 Python 3.9+ 和 Codex CLI。"
 }
 
 function fillForm(raw) {
