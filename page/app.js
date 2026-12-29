@@ -3,6 +3,8 @@ const DEFAULTS = {
   turnGuardEnabled: true,
   openMindsEnabled: true,
   pirtenGuardEnabled: true,
+  pirtenAutoEnabled: false,
+  pirtenAutoProject: "",
   tokenProviders: ["openminds"],
   mode: "checkpoint",
   maxTurns: 85,
@@ -287,6 +289,19 @@ function renderProviderChips() {
   }
 }
 
+function syncAutoUI() {
+  const field = document.getElementById("pirten-project")
+  const toggle = document.getElementById("pirten-auto")
+  const selected = parseList(document.getElementById("providers-input").value).some(id => ["pirten", "*"].includes(id.toLowerCase()))
+  const active = selected && document.getElementById("pirten-guard-toggle").checked && document.getElementById("enabled-toggle").checked
+  const valid = field.value.trim().startsWith("/") && field.value.trim() !== "/"
+  toggle.disabled = !toggle.checked && (!valid || !active)
+  field.disabled = toggle.checked
+  document.getElementById("pirten-auto-status").textContent = !active ? "请开启总开关和 Pirten 保护并选中 pirten。"
+    : !valid ? "请填写 macOS 或 Linux 项目绝对路径。"
+    : toggle.checked ? "保存后由插件宿主监听，启动结果见 magpie log。" : "需要 Python 3.9+ 和 Codex CLI。"
+}
+
 function fillForm(raw) {
   const src = raw && typeof raw === "object" ? raw : {}
   const hasLegacyKeys = LEGACY_OPTION_KEYS.some(key => Object.prototype.hasOwnProperty.call(src, key))
@@ -305,6 +320,8 @@ function fillForm(raw) {
     ? src.pirtenGuardEnabled !== false
     : src.callGuardEnabled !== false
   document.getElementById("pirten-guard-toggle").checked = pirtenGuardEnabled
+  document.getElementById("pirten-project").value = o.pirtenAutoProject || ""
+  document.getElementById("pirten-auto").checked = o.pirtenAutoEnabled === true
   document.getElementById("pirten-redaction-toggle").checked = o.pirtenRedactionEnabled !== false
   document.getElementById("pirten-output-limit-toggle").checked = o.pirtenOutputLimitEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
@@ -326,6 +343,7 @@ function fillForm(raw) {
   document.getElementById("hosts-input").value = (Array.isArray(o.hostPatterns) ? o.hostPatterns : DEFAULTS.hostPatterns).join(", ")
   syncModeUI()
   renderProviderChips()
+  syncAutoUI()
   return hasLegacyKeys
 }
 
@@ -347,6 +365,8 @@ function collectForm() {
     enabled,
     turnGuardEnabled: document.getElementById("turn-guard-toggle").checked,
     pirtenGuardEnabled: document.getElementById("pirten-guard-toggle").checked,
+    pirtenAutoEnabled: document.getElementById("pirten-auto").checked,
+    pirtenAutoProject: document.getElementById("pirten-project").value.trim(),
     mode,
     maxTurns,
     keepRecentTurns,
@@ -472,6 +492,7 @@ async function flushSave() {
 }
 
 function scheduleSave({ immediate = false, reason = "", normalize = false } = {}) {
+  syncAutoUI()
   if (reason) pendingReason = reason
   if (normalize) pendingNormalize = true
 
@@ -543,7 +564,7 @@ async function copyTextWithFeedback(text, okLabel) {
   }
   if (!statusEl) return
   if (pirtenCopyTimer) clearTimeout(pirtenCopyTimer)
-  statusEl.textContent = copied ? okLabel : "复制失败，请手动查看手册或运行 ./ctl.sh pirten-handoff --fix-config"
+  statusEl.textContent = copied ? okLabel : "请手动复制：" + text
   statusEl.className = copied ? "copy-status" : "copy-status is-error"
   pirtenCopyTimer = setTimeout(() => {
     statusEl.textContent = ""
@@ -621,6 +642,7 @@ async function init() {
     "keep-recent",
     "handoff-keep",
     "providers-input",
+    "pirten-project",
     "hosts-input",
   ]
   fields.forEach((id) => {
@@ -660,6 +682,9 @@ async function init() {
     scheduleSave({ immediate: true, reason: "reset", normalize: true })
   })
 
+  document.getElementById("pirten-auto").addEventListener("change", () => {
+    scheduleSave({ immediate: true })
+  })
   document.getElementById("copy-pirten-setup-btn").addEventListener("click", () => {
     copyTextWithFeedback(PIRTEN_SETUP_CMD, "已复制：./ctl.sh pirten-handoff --fix-config ✓")
   })

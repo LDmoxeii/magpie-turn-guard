@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.4.0</span>
+          <span class="version-badge">v1.4.1</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -136,12 +136,19 @@
         </label>
       </div>
       <div class="pirten-guide">
+        <div class="field">
+          <label for="pirten-project">Codex 任务项目根目录（绝对路径）</label>
+          <input type="text" id="pirten-project" placeholder="/path/to/project" spellcheck="false">
+          <label class="check-item"><input type="checkbox" id="pirten-auto">由 Magpie 自动启动 Codex CLI 续跑</label>
+          <p class="hint">首次启用会在缺少规则时追加项目 AGENTS.md。允许插件核对本机 Codex 记录，在此项目的 Pirten 交接完成后启动可写工作区的 CLI 会话。仅限可信项目。关闭后可更换目录。</p>
+          <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
+        </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">
           插件对 <code>pirten</code> <strong>不折叠历史、不改写会话标识、不注入提醒，也不直接读写本地文件</strong>，因此单会话累计 100 次调用上限不会在网关侧强行绕过；达到官方 78 轮 / 180K tokens 交接点或 92 轮 / 230K tokens 临近上限时，中间件仅在 <code>magpie log</code> 输出只读预警。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
         </p>
         <p class="hint">
-          <strong>官方合规避开 100 次上限的做法</strong>（见 <code>https://free.pirten.com/handoff</code> 与 <code>https://free.pirten.com/keys</code>）：在客户端安装官方 6 条避坑与 78~80 轮交接规则（<code>~/.codex/AGENTS.md</code> + <code>session-handoff</code> Skill）并在 <code>~/.codex/config.toml</code> 顶层设置 <code>approvals_reviewer = "user"</code>。长任务接近 <strong>78~80 轮</strong>或 <strong>180K~200K tokens</strong> 时，由编程客户端助手按官方规则写入 <code>HANDOFF.md</code> 并提示新开会话继续；每个独立会话保持 ≥2 轮用户互动与 15~100 轮助手回复、关闭自动压缩且不使用 <code>/compact</code>。
+          按 Pirten 交接规则，助手应在 78~80 轮或 180K~200K tokens 时写入 <code>HANDOFF.md</code> 并正常结束。首次添加项目规则后请新开会话加载。启用上方自动续跑后请保持 Magpie 运行。下方配置命令仅供手动安装规则，含 Codex 全局审批设置。
         </p>
         <div class="pirten-guide-actions">
           <button type="button" id="copy-pirten-setup-btn" class="btn-secondary btn-compact">复制官方交接配置命令</button>

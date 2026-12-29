@@ -18,7 +18,14 @@ resolve_magpie() {
   fi
 }
 
-MAGPIE_BIN="$(resolve_magpie)"
+case "${1:-status}" in
+  pirten-auto)
+    shift
+    exec python3 "$PLUGIN_DIR/pirten-auto.py" "$@"
+    ;;
+  pack|pirten-handoff|help|-h|--help) ;;
+  *) MAGPIE_BIN="$(resolve_magpie)" ;;
+esac
 MAGPIE_CFG_DIR="${MAGPIE_CONFIG_DIR:-$HOME/.config/magpie}"
 
 usage() {
@@ -26,6 +33,7 @@ usage() {
 百轮守护 (magpie-turn-guard) 管理工具
 
 用法:
+  ./ctl.sh pirten-auto [项目目录]  等待一次 Pirten 交接，自动新建 Codex CLI 会话续跑
   ./ctl.sh install               安装并启用插件（零侵入热加载，无需重启）
   ./ctl.sh enable  | on          启用插件
   ./ctl.sh disable | off         关闭插件（保留已存参数）
@@ -72,7 +80,7 @@ PY
 
 run_pirten_handoff() {
   python3 - "$@" <<'PY'
-import os, re, sys
+import os, re, sys, tempfile
 
 args = sys.argv[1:]
 mode_check = False
@@ -171,8 +179,8 @@ def atomic_write(path, content):
     mode = None
     if os.path.exists(path):
         mode = os.stat(path).st_mode
-    tmp = path + ".tmp-pirten-handoff"
-    with open(tmp, "w", encoding="utf-8") as f:
+    descriptor, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".pirten-")
+    with os.fdopen(descriptor, "w", encoding="utf-8") as f:
         f.write(content)
     if mode is not None:
         os.chmod(tmp, mode)
@@ -293,6 +301,14 @@ if mode_remove:
         if START in txt:
             os.remove(codex_skill)
             print(f"✓ 已移除托管的 {codex_skill}")
+    sys.exit(0)
+
+if os.environ.get("MAGPIE_PIRTEN_PROJECT_ONLY") == "1" and len(project_dirs) == 1:
+    path = os.path.join(project_dirs[0], "AGENTS.md")
+    if not has_handoff_rule(codex_agents) and not has_handoff_rule(path):
+        if os.path.islink(path):
+            sys.exit("无法写入符号链接")
+        upsert_block(path, CODEX_BLOCK)
     sys.exit(0)
 
 upsert_block(codex_agents, CODEX_BLOCK)
