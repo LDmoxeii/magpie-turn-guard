@@ -119,18 +119,23 @@ test("Pirten compaction requests bypass non-call strategies too", () => {
 })
 
 test("Non-Pirten providers keep turn-guard and token-guard folding unaffected", () => {
-  const xingchiCtx = {
-    provider: { id: "xingchiapi", origin: "https://api.xingchiapi.com" },
+  const turnCapCtx = {
+    provider: { id: "turn-cap", origin: "https://api.example.com" },
     protocol: "responses",
-    options: { providers: ["xingchiapi"], maxTurns: 20, keepRecentTurns: 10, logCompactions: false },
+    options: { providers: ["turn-cap"], maxTurns: 20, keepRecentTurns: 10, logCompactions: false },
   }
-  const folded = onProvider({ prompt_cache_key: "xc-thread", max_output_tokens: 4096, input: history(25) }, xingchiCtx)
+  const folded = onProvider({ prompt_cache_key: "tc-thread", max_output_tokens: 4096, input: history(25) }, turnCapCtx)
   assert.ok(folded && folded.input.length < history(25).length)
-  assert.notEqual(folded.prompt_cache_key, "xc-thread")
+  assert.notEqual(folded.prompt_cache_key, "tc-thread")
   assert.equal(folded.max_output_tokens, 4096)
 
-  const chatFolded = onProvider({ messages: history(25) }, { ...xingchiCtx, protocol: "chat" })
+  const chatFolded = onProvider({ messages: history(25) }, { ...turnCapCtx, protocol: "chat" })
   assert.ok(chatFolded && chatFolded.messages.length < history(25).length)
+
+  assert.equal(
+    onProvider({ input: history(25) }, { provider: { id: "turn-cap", origin: "https://api.example.com" }, protocol: "responses", options: {} }),
+    undefined,
+  )
 
   const omniaiCtx = {
     provider: { id: "omniai", origin: "https://sub.omniai.cc" },
@@ -188,4 +193,62 @@ test("Output override respects opt-out, provider, protocol and compaction bounda
   assert.equal(onProvider({ ...body, input: [{ type: "compaction" }] }, ctx), undefined)
   const chat = { messages: turn, prompt_cache_key: "test-thread", max_tokens: 1000 }
   assert.equal(onProvider(chat, { ...ctx, protocol: "chat" }), undefined)
+})
+
+test("Pirten emits read-only handoff threshold logs without mutating requests or logging text", () => {
+  const logged = []
+  const origLog = console.log
+  console.log = (...args) => logged.push(args.join(" "))
+  try {
+    const logCtx = {
+      provider: { id: "pirten" },
+      protocol: "responses",
+      options: { providers: ["pirten"], pirtenGuardEnabled: true, pirtenOutputLimitEnabled: false, logCompactions: true },
+    }
+    // Below 78 turns and below 180K tokens -> no warning
+    assert.equal(onProvider({ input: history(40) }, logCtx), undefined)
+    assert.equal(logged.length, 0)
+
+    // At 78 turns -> official handoff point reminder, zero mutation
+    const body78 = {
+      prompt_cache_key: "pirten-stay-same",
+      client_metadata: { session_id: "pirten-stay-same" },
+      input: [...history(78), { role: "user", content: "PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG" }],
+    }
+    const snap78 = structuredClone(body78)
+    assert.equal(onProvider(body78, logCtx), undefined)
+    assert.deepEqual(body78, snap78)
+    assert.equal(logged.length, 1)
+    assert.match(logged[0], /\[magpie-turn-guard\] pirten handoff point: 78 turns/)
+    assert.ok(!logged[0].includes("PRIVATE_SENTINEL_PHRASE_DO_NOT_LOG"))
+
+    // At 92 turns -> CRITICAL warning, still zero mutation
+    assert.equal(onProvider({ input: history(92) }, logCtx), undefined)
+    assert.equal(logged.length, 2)
+    assert.match(logged[1], /\[magpie-turn-guard\] pirten CRITICAL: 92 turns/)
+
+    // Reasoning encrypted_content should not false-trigger 180K token warning
+    const encryptedBody = {
+      input: [
+        { role: "user", content: "hi" },
+        { type: "reasoning", encrypted_content: "A".repeat(700000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(encryptedBody, logCtx), undefined)
+    assert.equal(logged.length, 2)
+
+    // Genuine >=180K token text -> triggers handoff warning
+    const hugeTextBody = {
+      input: [
+        { role: "user", content: "x".repeat(600000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(hugeTextBody, logCtx), undefined)
+    assert.equal(logged.length, 3)
+    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point:/)
+  } finally {
+    console.log = origLog
+  }
 })

@@ -290,6 +290,25 @@ input[type="text"] {
   font-weight: 600;
   margin-bottom: 4px;
 }
+.pirten-guide-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.btn-compact {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.copy-status {
+  font-size: 12px;
+  color: #10b981;
+}
+.copy-status.is-error {
+  color: #ef4444;
+}
 .actions-bar {
   display: flex;
   flex-wrap: wrap;

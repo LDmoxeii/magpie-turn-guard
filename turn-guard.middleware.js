@@ -1,6 +1,6 @@
-// Xingchi 100-Turn Guard for Magpie Gateway (runs in-process on moejs).
+// Turn Guard for Magpie Gateway (runs in-process on moejs).
 // Automatically folds or hands off conversation context before an upstream
-// provider with a per-conversation model-turn cap (e.g. Xingchi's 100-turn limit)
+// provider with a per-conversation model-turn cap (e.g. a 100-turn limit)
 // rejects the request, keeping Codex / Claude / OpenCode tasks running seamlessly.
 
 const DEFAULT_OPTIONS = {
@@ -17,8 +17,8 @@ const DEFAULT_OPTIONS = {
   pirtenRedactionEnabled: true,
   pirtenOutputLimitEnabled: true,
   tokenProviders: ["openminds"],
-  providers: ["xingchiapi"],
-  hostPatterns: ["xingchiapi.com"],
+  providers: [],
+  hostPatterns: [],
   rotateCacheKey: true,
   maxDigestChars: 18000,
   logCompactions: true,
@@ -109,7 +109,7 @@ function tokenBudgetCut(body, turns, protectedItems, opts) {
     }
   }
   if (remaining > openMindsTokenBudget && opts.logCompactions && typeof console !== "undefined") {
-    console.log(`[xingchi-turn-guard] ~${Math.min(initial, remaining)} tokens after budget check, latest turn and instructions preserved`)
+    console.log(`[magpie-turn-guard] ~${Math.min(initial, remaining)} tokens after budget check, latest turn and instructions preserved`)
   }
   return remaining < initial ? cut : 0
 }
@@ -193,7 +193,6 @@ function matchesProvider(ctx, opts) {
       if (pat && (origin.indexOf(pat) >= 0 || (originHost && originHost.indexOf(pat) >= 0))) return true
     }
   }
-  if (opts.providers.includes("xingchiapi") && p.name === "星驰") return true
   return false
 }
 
@@ -636,7 +635,7 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
     const mdl = body.model || (ctx && ctx.model) || ""
-    console.log(`[xingchi-turn-guard] ${ opts.mode }: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (epoch ${ segment }, folded 1..${ cutTurns })`)
+    console.log(`[magpie-turn-guard] ${ opts.mode }: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (epoch ${ segment }, folded 1..${ cutTurns })`)
   }
 
   return nextBody
@@ -748,7 +747,7 @@ function compactChatBody(body, opts, ctx) {
   const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts)
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
-    console.log(`[xingchi-turn-guard] chat ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
+    console.log(`[magpie-turn-guard] chat ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
   }
   return nextBody
 }
@@ -847,7 +846,7 @@ function compactAnthropicBody(body, opts, ctx) {
 
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
-    console.log(`[xingchi-turn-guard] anthropic ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
+    console.log(`[magpie-turn-guard] anthropic ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
   }
   return { ...body, messages: merged }
 }
@@ -989,9 +988,50 @@ function redactPirtenBody(body, logEnabled) {
     result[field] = updated
   }
   if (result !== body && logEnabled && typeof console !== "undefined") {
-    console.log("[xingchi-turn-guard] pirten redacted: " + JSON.stringify(counts))
+    console.log("[magpie-turn-guard] pirten redacted: " + JSON.stringify(counts))
   }
   return result
+}
+
+const PIRTEN_HANDOFF_WARN_TURNS = 78
+const PIRTEN_HANDOFF_CRITICAL_TURNS = 92
+const PIRTEN_HANDOFF_WARN_TOKENS = 180000
+const PIRTEN_HANDOFF_CRITICAL_TOKENS = 230000
+
+function estimatePirtenTokens(value) {
+  if (typeof value === "string") return estimateTokens(value)
+  if (!value || typeof value !== "object") return 1
+  let tokens = 2
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      tokens += estimatePirtenTokens(value[index])
+    }
+  } else {
+    for (const key of Object.keys(value)) {
+      if (key === "encrypted_content" || key === "signature") continue
+      tokens += 3 + Math.ceil(key.length / 3) + estimatePirtenTokens(value[key])
+    }
+  }
+  return tokens
+}
+
+function logPirtenHandoffReminder(body, protocol, opts) {
+  if (!opts.logCompactions || typeof console === "undefined" || typeof console.log !== "function") return
+  if (protocol !== "responses" && (protocol || !Array.isArray(body.input))) return
+  if (!Array.isArray(body.input) || body.input.length === 0) return
+  const { turns } = segmentResponsesInput(body.input)
+  const turnCount = turns.length
+  const estTokens = estimatePirtenTokens(body)
+  const approxK = Math.round(estTokens / 1000)
+  if (turnCount >= PIRTEN_HANDOFF_CRITICAL_TURNS || estTokens >= PIRTEN_HANDOFF_CRITICAL_TOKENS) {
+    console.log(
+      `[magpie-turn-guard] pirten CRITICAL: ${turnCount} turns / ~${approxK}K tokens — nearing 100-call / 250K cap; write HANDOFF.md and open a new session immediately (https://free.pirten.com/handoff)`
+    )
+  } else if (turnCount >= PIRTEN_HANDOFF_WARN_TURNS || estTokens >= PIRTEN_HANDOFF_WARN_TOKENS) {
+    console.log(
+      `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — reached official 78~80 turns / 180K~200K handoff threshold; write HANDOFF.md and open a new session (https://free.pirten.com/handoff)`
+    )
+  }
 }
 
 export function onProvider(body, ctx) {
@@ -1012,10 +1052,11 @@ export function onProvider(body, ctx) {
       hasResponsesCompaction(body.input)
     ) {
       if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-        console.log("[xingchi-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
+        console.log("[magpie-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
       }
       return undefined
     }
+    logPirtenHandoffReminder(body, protocol, opts)
     const sanitized = opts.pirtenRedactionEnabled
       ? redactPirtenBody(body, opts.logCompactions)
       : body

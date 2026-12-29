@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>百轮守护 (xingchi-turn-guard) · 使用与分发说明文档</title>
+  <title>百轮守护 (magpie-turn-guard) · 使用与分发说明文档</title>
   <style>
     :root {
       --bg: #f6f8fb;
@@ -282,18 +282,18 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.3.12 · MIT License</span>
+          <span class="badge">v1.4.0 · MIT License</span>
         </div>
-        <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
+        <h1>百轮守护（<code>magpie-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
-          专为星驰（<code>api.xingchiapi.com</code> / <code>xingchiapi</code>）等存在单会话 <strong>100 轮模型回复限制</strong> 的中转站打造。在接近轮数红线时于 Magpie 网关内存层无感完成历史摘要压缩或跨窗交接，无需改写 Codex 本地数据库，不中断工具链与子代理任务。
+          为存在单会话<strong>轮数限制</strong>、<strong>上下文 Token 上限</strong>或需要 <strong>Pirten 合规保护</strong> 的 Magpie 供应商打造。按供应商独立生效，在 Magpie 网关内存层完成历史摘要压缩、跨窗交接或低侵入合规保护，无需改写 Codex 本地数据库，不中断工具链与子代理任务。
         </p>
       </header>
 
       <section class="card" id="why">
         <h2>1. 问题根因与设计原理</h2>
         <p>
-          星驰中转站会对每次 <code>/v1/responses</code>、<code>/v1/chat/completions</code> 或 <code>/v1/messages</code> 请求体内的<strong>连续模型输出块</strong>无状态计数。一旦达到 100 轮，就会直接返回 <code>HTTP 400：当前会话模型已回复 100 轮，达到上限</code>。而 Codex 客户端自带的自动压缩只按 Token 数触发，在密集执行终端命令、补丁修改与子代理调度的任务中，往往远未达到 Token 上限就先撞上 100 轮红线导致任务中断。
+          部分上游会对每次 <code>/v1/responses</code>、<code>/v1/chat/completions</code> 或 <code>/v1/messages</code> 请求体内的<strong>连续模型输出块</strong>无状态计数，达到单会话轮数上限（如 100 轮）即拒绝请求；另一些上游（如 OpenMinds）则设有较紧的上下文 Token 上限。而客户端自带的自动压缩在工具密集型任务中往往触发时机不匹配，容易提前撞上红线导致任务中断。
         </p>
         <div class="diagram-box" aria-label="百轮守护网关工作流程图">
           <svg viewBox="0 0 820 175" xmlns="http://www.w3.org/2000/svg">
@@ -317,7 +317,7 @@
             <path d="M 364 104 L 424 132" stroke="#5b9bff" stroke-width="1.8" marker-end="url(#arrow)"/>
 
             <rect x="428" y="12" width="212" height="54" rx="10" fill="none" stroke="#22c55e" stroke-width="1.8"/>
-            <text x="534" y="35" text-anchor="middle" fill="currentColor" font-size="12.5" font-weight="600">未超阈值（≤ 85 轮）或非星驰</text>
+            <text x="534" y="35" text-anchor="middle" fill="currentColor" font-size="12.5" font-weight="600">未超阈值（≤ 85 轮）或未命中</text>
             <text x="534" y="54" text-anchor="middle" fill="#64748b" font-size="11.5">100% 原样直通，零改写</text>
 
             <rect x="428" y="96" width="212" height="68" rx="10" fill="none" stroke="#f59e0b" stroke-width="1.8"/>
@@ -368,21 +368,21 @@
       <section class="card" id="install">
         <h2>3. 安装、启停与图形面板</h2>
         <h3>方式 A：从离线文件夹安装</h3>
-        <p>解压插件包后，在终端进入 <code>xingchi-turn-guard</code> 目录执行：</p>
+        <p>解压插件包后，在终端进入 <code>magpie-turn-guard</code> 目录执行：</p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh install">复制</button>
           <pre><code># macOS / Linux 一键安装并热加载生效（无需重启 Magpie 或 Codex）
 ./ctl.sh install
 
 # Windows / macOS / Linux 通用原生命令
-magpie plugin add ./xingchi-turn-guard</code></pre>
+magpie plugin add ./magpie-turn-guard</code></pre>
         </div>
 
         <h3>方式 B：从 GitHub 仓库一行命令安装</h3>
         <p>任何平台（macOS / Windows / Linux）的 Magpie 用户均可直接执行：</p>
         <div class="code-wrap">
-          <button class="copy-btn" data-copy="magpie plugin add github:q80480305/xingchi-turn-guard">复制</button>
-          <pre><code>magpie plugin add github:q80480305/xingchi-turn-guard</code></pre>
+          <button class="copy-btn" data-copy="magpie plugin add github:q80480305/magpie-turn-guard">复制</button>
+          <pre><code>magpie plugin add github:q80480305/magpie-turn-guard</code></pre>
         </div>
 
         <h3>图形界面管理（推荐日常使用）</h3>
@@ -390,9 +390,9 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
           <li>打开 Magpie 左侧的<strong>「百轮守护」</strong>。设置自动保存，三套策略共用总开关和日志设置。</li>
           <li>在任一策略下点选供应商。在其他策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
           <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅处理 Responses 请求，其他协议原样通过。</li>
-          <li><strong>按轮数压缩</strong> 适合星驰等限制模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
-          <li><strong>Pirten 合规保护</strong>：仅针对 <code>pirten</code>。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）以及可选的 65,535 最大输出设置，长任务配合官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）78~80 轮交接。星驰、OpenMinds 及其他供应商不受影响。</li>
-          <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>xingchi-turn-guard</code>，可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
+          <li><strong>按轮数压缩</strong> 适合限制单会话模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
+          <li><strong>Pirten 合规保护</strong>：仅针对 <code>pirten</code>。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）、可选的 65,535 最大输出设置，以及 78 轮 / 180K tokens（及 92 轮 / 230K tokens 临近上限）只读日志预警（中间件不写本地文件）。长任务需在客户端运行 <code>./ctl.sh pirten-handoff --fix-config</code> 安装官方规则，由客户端助手按 <code>https://free.pirten.com/handoff</code> 在 78~80 轮写入 <code>HANDOFF.md</code> 并提示新开会话。OpenMinds 及其他供应商不受影响。</li>
+          <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>magpie-turn-guard</code>（旧版安装显示为原路径/仓库名），可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
         </ul>
       </section>
 
@@ -416,7 +416,11 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
 ./ctl.sh mode checkpoint 85 30
 
 # 清理旧版残留的会话轮换请求头（仅从旧版升级时按需执行一次）
-./ctl.sh clear-headers</code></pre>
+./ctl.sh clear-headers
+
+# 安装/检查 Pirten 官方 78~80 轮 HANDOFF.md 交接规则并设置 approvals_reviewer = "user"
+./ctl.sh pirten-handoff --fix-config
+./ctl.sh pirten-handoff --check</code></pre>
         </div>
       </section>
 
@@ -449,7 +453,7 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
             <tr>
               <td><code>turnGuardEnabled</code></td>
               <td><code>true</code></td>
-              <td>单独暂停或启用星驰等供应商的轮数守护，保留已选择的供应商。</td>
+              <td>单独暂停或启用按轮数压缩策略组，保留已选择的供应商。</td>
             </tr>
             <tr>
               <td><code>openMindsEnabled</code></td>
@@ -498,12 +502,12 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
             </tr>
             <tr>
               <td><code>providers</code></td>
-              <td><code>["xingchiapi"]</code></td>
+              <td><code>[]</code></td>
               <td>匹配的 Magpie 供应商 ID 列表（支持路由组如 <code>group/*</code>、<code>auto/*</code> 最终分发到该供应商时自动命中）；与 <code>hostPatterns</code> 满足任一项即生效。</td>
             </tr>
             <tr>
               <td><code>hostPatterns</code></td>
-              <td><code>["xingchiapi.com"]</code></td>
+              <td><code>[]</code></td>
               <td>可选兜底项，按上游 Base URL 域名关键字匹配（允许留空，已配供应商 ID 时不填域名也可生效；填写完整 URL 时会自动提取域名）。</td>
             </tr>
             <tr>
@@ -526,7 +530,7 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
 # 2. 彻底物理清除：执行上述全部清理后，连同当前插件源码文件夹自身一并删除，不留任何文件
 ./ctl.sh uninstall --purge</code></pre>
         </div>
-        <p>如果是通过 GitHub 或 <code>magpie plugin add</code> 安装的用户，也可以直接运行 <code>magpie plugin rm xingchi-turn-guard</code> 或在 Magpie 图形界面的「设置 › 插件」中点击移除。</p>
+        <p>如果是通过 GitHub 或 <code>magpie plugin add</code> 安装的用户，也可以直接运行 <code>magpie plugin rm magpie-turn-guard</code> 或在 Magpie 图形界面的「设置 › 插件」中点击移除。</p>
       </section>
 
       <section class="card" id="share">
@@ -537,10 +541,10 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.12.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 magpie-turn-guard-v1.4.0.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>xingchi-turn-guard-v1.3.12.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>magpie-turn-guard-v1.4.0.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./magpie-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">
@@ -548,20 +552,20 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
         </div>
         <p>目录内已为你配置好标准的 <code>package.json</code>（含 <code>magpie</code> 插件清单字段）、<code>LICENSE</code>（MIT 开源协议）与 <code>.gitignore</code>，且已核验不包含任何本机路径或敏感凭据。只需按以下三步即可发布到 GitHub：</p>
         <div class="code-wrap">
-          <button class="copy-btn" data-copy="git init && git add . && git commit -m 'feat: initial release of xingchi-turn-guard'">复制</button>
-          <pre><code>cd xingchi-turn-guard
+          <button class="copy-btn" data-copy="git init && git add . && git commit -m 'feat: initial release of magpie-turn-guard'">复制</button>
+          <pre><code>cd magpie-turn-guard
 git init
 git add .
-git commit -m "feat: initial release of xingchi-turn-guard"
+git commit -m "feat: initial release of magpie-turn-guard"
 
 # 关联 GitHub 仓库并推送
 git branch -M main
-git remote add origin https://github.com/q80480305/xingchi-turn-guard.git
+git remote add origin https://github.com/q80480305/magpie-turn-guard.git
 git push -u origin main</code></pre>
         </div>
         <p>推送完成后：</p>
         <ul>
-          <li>别人安装只需一行命令：<code>magpie plugin add github:q80480305/xingchi-turn-guard</code>（或在 Magpie 图形界面插件栏填入 <code>github:q80480305/xingchi-turn-guard</code>）。</li>
+          <li>别人安装只需一行命令：<code>magpie plugin add github:q80480305/magpie-turn-guard</code>（或在 Magpie 图形界面插件栏填入 <code>github:q80480305/magpie-turn-guard</code>）。</li>
           <li>通过 GitHub 默认分支安装后，Magpie 检测到新提交时会在「插件 › 已安装」显示更新。用户可以在插件页开启自动更新，或运行 <code>magpie plugin update</code> 更新所有可更新的插件。</li>
         </ul>
       </section>
@@ -581,7 +585,7 @@ git push -u origin main</code></pre>
         <p>不需要。Pirten 管理员不建议篡改会话标识或自动折叠历史，<code>v1.3.12</code> 已彻底移除会话轮换与 <code>sync-headers</code>。若此前在旧版本执行过 <code>./ctl.sh sync-headers</code>，执行一次 <code>./ctl.sh clear-headers</code> 清理旧模板头即可；接近 78~80 轮或 180K~200K tokens 时，请按官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）开新会话继续。</p>
 
         <h3>Q5：本地更新了插件代码，为什么 Magpie 桌面端「百轮守护」界面没看到变化？</h3>
-        <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.12</code> 徽章与最新界面。</p>
+        <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.4.0</code> 徽章与最新界面。</p>
 
         <h3>Q6：Pirten 开发者计划的「助手回复轮数不足 / 用户交互轮数不足 / 回复未完整结束」如何避免？</h3>
         <p>每个独立会话需有至少 2 次真实用户互动、15 轮助手回复，并等待回复完整结束。自 <code>v1.3.12</code> 起，插件已移除所有历史折叠、会话 ID 轮换与提醒注入逻辑，请按官方 <code>HANDOFF.md</code> 守则在同一会话完成端到端开发与验证，长任务在 78~80 轮提前交接。</p>
@@ -595,7 +599,7 @@ git push -u origin main</code></pre>
       </section>
 
       <footer>
-        百轮守护 (<code>xingchi-turn-guard</code>) · Magpie Gateway Middleware Plugin · MIT License
+        百轮守护 (<code>magpie-turn-guard</code>) · Magpie Gateway Middleware Plugin · MIT License
       </footer>
     </main>
   </div>

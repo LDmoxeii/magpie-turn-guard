@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>百轮守护 · Xingchi Turn Guard</title>
+  <title>百轮守护 · Magpie Turn Guard</title>
   <link rel="stylesheet" href="style.css">
   <script src="_magpie/bridge.js"></script>
   <script src="app.js" defer></script>
@@ -14,7 +14,7 @@
       <div class="hero-main">
         <div class="title-row">
           <h1>百轮守护</h1>
-          <span class="version-badge">v1.3.12</span>
+          <span class="version-badge">v1.4.0</span>
           <span id="status-pill" class="pill pill-on">已启用</span>
           <span id="autosave-badge" class="autosave-badge" aria-live="polite">更改自动保存</span>
         </div>
@@ -66,7 +66,7 @@
           <span>启用轮数守护</span>
         </label>
       </div>
-      <p class="policy-desc">适用于有回复轮数限制的供应商。星驰上限为 100 轮。</p>
+      <p class="policy-desc">适用于有回复轮数限制的供应商（例如单会话 100 轮上限）。</p>
       <div id="provider-chips" class="chips" role="group" aria-label="按轮数压缩的供应商"></div>
       <div class="mode-grid" id="mode-grid">
         <label class="mode-card" data-mode="checkpoint">
@@ -91,7 +91,7 @@
             <input type="number" id="max-turns" min="20" max="98" step="1" value="85">
             <span class="unit">轮</span>
           </div>
-          <p class="hint">星驰建议设为 80–90 轮。</p>
+          <p class="hint">100 轮上限的供应商建议设为 80–90 轮。</p>
         </div>
 
         <div class="field" id="keep-checkpoint-wrap">
@@ -123,7 +123,7 @@
           <span>启用 Pirten 保护</span>
         </label>
       </div>
-      <p class="policy-desc">仅针对 <code>pirten</code>：严格遵循官方要求，不折叠历史、不改写会话 ID/请求头、不注入提示词，仅提供敏感信息脱敏与可选输出上限；星驰、OpenMinds 及其他供应商不受影响。</p>
+      <p class="policy-desc">仅针对 <code>pirten</code>：严格遵循官方要求，不折叠历史、不改写会话 ID/请求头、不注入提示词，仅提供敏感信息脱敏与可选输出上限；OpenMinds 及其他供应商不受影响。</p>
       <div id="pirten-provider-chips" class="chips" role="group" aria-label="Pirten 合规保护供应商"></div>
       <div class="toggles-row">
         <label class="check-item">
@@ -138,11 +138,16 @@
       <div class="pirten-guide">
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">
-          插件对 <code>pirten</code> <strong>不折叠历史、不改写会话标识、不注入提醒</strong>，也无需同步任何 HTTP 请求头（若旧版曾执行过 <code>sync-headers</code>，在终端执行一次 <code>./ctl.sh clear-headers pirten</code> 即可清理）。
+          插件对 <code>pirten</code> <strong>不折叠历史、不改写会话标识、不注入提醒，也不直接读写本地文件</strong>，因此单会话累计 100 次调用上限不会在网关侧强行绕过；达到官方 78 轮 / 180K tokens 交接点或 92 轮 / 230K tokens 临近上限时，中间件仅在 <code>magpie log</code> 输出只读预警。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
         </p>
         <p class="hint">
-          每个独立会话请在同一窗口完成端到端开发与验证（至少 2 轮真实用户互动、15 轮助手/工具回复，并等待回复完整结束）；长任务接近 <strong>78~80 轮</strong>或 <strong>180K~200K tokens</strong> 时，按官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）写入交接文件并开新会话衔接。Pirten 仅支持 Responses 纯文本，不要发送图片；若遇 429，请先查看 <code>/usage</code> 并稍等后重试。
+          <strong>官方合规避开 100 次上限的做法</strong>（见 <code>https://free.pirten.com/handoff</code> 与 <code>https://free.pirten.com/keys</code>）：在客户端安装官方 6 条避坑与 78~80 轮交接规则（<code>~/.codex/AGENTS.md</code> + <code>session-handoff</code> Skill）并在 <code>~/.codex/config.toml</code> 顶层设置 <code>approvals_reviewer = "user"</code>。长任务接近 <strong>78~80 轮</strong>或 <strong>180K~200K tokens</strong> 时，由编程客户端助手按官方规则写入 <code>HANDOFF.md</code> 并提示新开会话继续；每个独立会话保持 ≥2 轮用户互动与 15~100 轮助手回复、关闭自动压缩且不使用 <code>/compact</code>。
         </p>
+        <div class="pirten-guide-actions">
+          <button type="button" id="copy-pirten-setup-btn" class="btn-secondary btn-compact">复制官方交接配置命令</button>
+          <button type="button" id="copy-pirten-resume-btn" class="btn-secondary btn-compact">复制新会话续接开场白</button>
+          <span id="pirten-copy-status" class="copy-status" aria-live="polite"></span>
+        </div>
       </div>
     </section>
 
@@ -151,12 +156,12 @@
       <div class="field-grid compact-top">
         <div class="field">
           <label for="providers-input">生效供应商 ID（逗号分隔，<code>*</code> 选中全部）</label>
-          <input type="text" id="providers-input" value="xingchiapi" placeholder="xingchiapi">
+          <input type="text" id="providers-input" value="" placeholder="可留空，或点选上方标签；例如 openminds, pirten">
           <p class="hint">手填 ID 后可在上方切换策略。OpenMinds 默认按 token 压缩，Pirten 固定走合规保护，其他供应商按轮数压缩。</p>
         </div>
         <div class="field">
           <label for="hosts-input">域名关键字（选填，逗号分隔）</label>
-          <input type="text" id="hosts-input" value="xingchiapi.com" placeholder="可留空；例如 xingchiapi.com">
+          <input type="text" id="hosts-input" value="" placeholder="可留空；例如 api.example.com">
           <p class="hint">填 ID 后可留空。取消选择后，匹配这里的域名仍会触发守护。</p>
         </div>
       </div>

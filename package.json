@@ -1,6 +1,6 @@
 {
-  "name": "xingchi-turn-guard",
-  "version": "1.3.12",
+  "name": "magpie-turn-guard",
+  "version": "1.4.0",
   "description": "Magpie gateway middleware with per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
   "type": "module",
   "files": [
@@ -18,7 +18,6 @@
     "magpie",
     "magpie-middleware",
     "codex",
-    "xingchi",
     "compaction",
     "handoff",
     "turn-limit"
@@ -26,10 +25,15 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/q80480305/xingchi-turn-guard.git"
+    "url": "https://github.com/q80480305/magpie-turn-guard.git"
   },
-  "homepage": "https://github.com/q80480305/xingchi-turn-guard#readme",
+  "homepage": "https://github.com/q80480305/magpie-turn-guard#readme",
   "magpie": {
+    "name": "百轮守护 (Turn Guard)",
+    "summary": {
+      "en": "Per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
+      "zh": "按供应商独立配置按轮数压缩、按 token 压缩，以及 Pirten 合规保护与官方交接辅助。"
+    },
     "middleware": "./turn-guard.middleware.js",
     "icon": "page/icon.svg",
     "page": {
@@ -58,12 +62,8 @@
       "pirtenRedactionEnabled": true,
       "pirtenOutputLimitEnabled": true,
       "tokenProviders": ["openminds"],
-      "providers": [
-        "xingchiapi"
-      ],
-      "hostPatterns": [
-        "xingchiapi.com"
-      ],
+      "providers": [],
+      "hostPatterns": [],
       "rotateCacheKey": true,
       "maxDigestChars": 18000,
       "logCompactions": true

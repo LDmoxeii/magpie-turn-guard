@@ -12,15 +12,11 @@ const DEFAULTS = {
   openMindsFoldStep: 50000,
   pirtenRedactionEnabled: true,
   pirtenOutputLimitEnabled: true,
-  providers: ["xingchiapi"],
-  hostPatterns: ["xingchiapi.com"],
+  providers: [],
+  hostPatterns: [],
   rotateCacheKey: true,
   maxDigestChars: 18000,
   logCompactions: true,
-}
-
-const KNOWN_PROVIDER_HOSTS = {
-  xingchiapi: ["xingchiapi.com"],
 }
 
 const LEGACY_OPTION_KEYS = [
@@ -39,6 +35,8 @@ const LEGACY_OPTION_KEYS = [
 
 const MIN_SAVE_INTERVAL_MS = 1150
 const INPUT_DEBOUNCE_MS = 650
+const PIRTEN_SETUP_CMD = "./ctl.sh pirten-handoff --fix-config"
+const PIRTEN_RESUME_PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。"
 
 let knownProviders = []
 let tokenProviders = new Set()
@@ -51,6 +49,7 @@ let pendingNormalize = false
 let lastSavedSerialized = ""
 let toastTimer = null
 let badgeTimer = null
+let pirtenCopyTimer = null
 
 function parseList(str, fallback = null) {
   const seen = new Set()
@@ -119,9 +118,6 @@ function extractProviderHosts(provider) {
   const pid = typeof provider.id === "string" ? provider.id.trim().toLowerCase() : ""
   if (pid && isDomainLike(pid)) {
     push(pid)
-  }
-  if (pid && KNOWN_PROVIDER_HOSTS[pid]) {
-    KNOWN_PROVIDER_HOSTS[pid].forEach(push)
   }
 
   return hosts
@@ -523,6 +519,39 @@ function scheduleSave({ immediate = false, reason = "", normalize = false } = {}
   }
 }
 
+async function copyTextWithFeedback(text, okLabel) {
+  const statusEl = document.getElementById("pirten-copy-status")
+  let copied = false
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text)
+      copied = true
+    }
+  } catch {}
+  if (!copied && typeof document !== "undefined" && typeof document.execCommand === "function") {
+    try {
+      const ta = document.createElement("textarea")
+      ta.value = text
+      ta.setAttribute("readonly", "")
+      ta.style.position = "fixed"
+      ta.style.opacity = "0"
+      document.body.appendChild(ta)
+      ta.select()
+      copied = document.execCommand("copy")
+      document.body.removeChild(ta)
+    } catch {}
+  }
+  if (!statusEl) return
+  if (pirtenCopyTimer) clearTimeout(pirtenCopyTimer)
+  statusEl.textContent = copied ? okLabel : "复制失败，请手动查看手册或运行 ./ctl.sh pirten-handoff --fix-config"
+  statusEl.className = copied ? "copy-status" : "copy-status is-error"
+  pirtenCopyTimer = setTimeout(() => {
+    statusEl.textContent = ""
+    statusEl.className = "copy-status"
+    pirtenCopyTimer = null
+  }, 3000)
+}
+
 async function init() {
   if (typeof magpie !== "undefined") {
     await magpie.ready
@@ -629,6 +658,13 @@ async function init() {
   document.getElementById("reset-btn").addEventListener("click", () => {
     fillForm(DEFAULTS)
     scheduleSave({ immediate: true, reason: "reset", normalize: true })
+  })
+
+  document.getElementById("copy-pirten-setup-btn").addEventListener("click", () => {
+    copyTextWithFeedback(PIRTEN_SETUP_CMD, "已复制：./ctl.sh pirten-handoff --fix-config ✓")
+  })
+  document.getElementById("copy-pirten-resume-btn").addEventListener("click", () => {
+    copyTextWithFeedback(PIRTEN_RESUME_PROMPT, "已复制官方新会话续接开场白 ✓")
   })
 }
 
