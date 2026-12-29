@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { onProvider } from "./turn-guard.middleware.js"
 
-const options = { providers: ["pirten", "other"], callProviders: ["pirten", "other"], logCompactions: false }
+const options = { providers: ["pirten", "other"], logCompactions: false }
 const ctx = { provider: { id: "pirten" }, protocol: "responses", options }
 const sample = "synthetic-only-".repeat(3)
 
@@ -82,6 +82,54 @@ test("Structured tool output and mixed case key text are masked using local fixt
   assert.ok(!result.input[0].output.includes(sample))
 })
 
+test("Pirten strips copied pirten_ref text while preserving reasoning encrypted_content", () => {
+  const activeRef = "pirten_ref:v1:ActiveReasoningRef_123456=="
+  const copiedRef = "pirten_ref:v1:CopiedFromOldLog_abcdef=="
+  const input = [
+    { type: "reasoning", id: "rs_1", encrypted_content: activeRef },
+    { type: "function_call_output", call_id: "c1", output: `old log line ${copiedRef} ok` },
+    { role: "assistant", content: [{ type: "output_text", text: `quoted ${copiedRef}` }] },
+  ]
+  const result = onProvider({ input, prompt_cache_key: "keep-id" }, {
+    ...ctx, options: { ...options, pirtenOutputLimitEnabled: false },
+  })
+  assert.equal(result.prompt_cache_key, "keep-id")
+  assert.equal(result.input[0].encrypted_content, activeRef)
+  assert.equal(result.input[1].output, "old log line [REDACTED_PIRTEN_REF] ok")
+  assert.equal(result.input[2].content[0].text, "quoted [REDACTED_PIRTEN_REF]")
+})
+
+test("Pirten redaction preserves Magpie native markers and 64-bit JSON integers", () => {
+  const keyMarker = "{{OPENAI_KEY_a2b3c4d5}}"
+  const dbMarker = "{{DB_PASS_m2n3p4q5}}"
+  const jsonOutput = `{"snowflake":9007199254740993,"amount":12.50,"Authorization":"Bearer ${keyMarker}","password":"${dbMarker}","Accept":"text/plain"}`
+  const textLines = [
+    `curl -H 'Authorization: Bearer ${keyMarker}' -H 'Accept: text/plain' /ok`,
+    `Authorization: Bearer ${keyMarker}`,
+    `Bearer ${keyMarker}`,
+    `OPENAI_API_KEY=${keyMarker}`,
+    `postgres://app:${dbMarker}@localhost/db`,
+  ].join("\n")
+  const result = onProvider({
+    input: [
+      { type: "function_call_output", call_id: "c1", output: jsonOutput },
+      { role: "user", content: [{ type: "input_text", text: textLines }] },
+    ],
+  }, { ...ctx, options: { ...options, pirtenOutputLimitEnabled: false } })
+
+  const outJson = result.input[0].output
+  assert.ok(outJson.includes('"snowflake":9007199254740993'))
+  assert.ok(outJson.includes('"amount":12.50'))
+  assert.ok(!/Authorization/i.test(outJson))
+  assert.ok(outJson.includes(keyMarker))
+  assert.ok(outJson.includes(`"password":"${dbMarker}"`))
+
+  const outText = result.input[1].content[0].text
+  assert.ok(!/Authorization|Bearer/i.test(outText))
+  assert.equal(outText.match(/\{\{OPENAI_KEY_a2b3c4d5\}\}/g).length, 4)
+  assert.ok(outText.includes(`postgres://app:${dbMarker}@localhost/db`))
+})
+
 test("Pirten masks history and tool data without mutating the source", () => {
   const original = structuredClone(body)
   const result = onProvider(body, ctx)
@@ -95,9 +143,15 @@ test("Pirten masks history and tool data without mutating the source", () => {
 
 test("Pirten opt-out, disabled plugin, other providers and vault references", () => {
   assert.equal(onProvider(body, { ...ctx, options: { ...options, enabled: false } }), undefined)
-  for (const config of [{ ...ctx, provider: { id: "other" } }, { ...ctx, options: { ...options, pirtenRedactionEnabled: false } }]) {
-    assert.deepEqual(onProvider(body, config).input, body.input)
-  }
+  assert.equal(onProvider(body, { ...ctx, options: { ...options, pirtenGuardEnabled: false } }), undefined)
+  assert.equal(onProvider(body, { ...ctx, provider: { id: "other" } }), undefined)
+  const noRedact = onProvider(body, { ...ctx, options: { ...options, pirtenRedactionEnabled: false } })
+  assert.deepEqual(noRedact.input, body.input)
+  assert.equal(noRedact.max_output_tokens, 65535)
+  assert.equal(
+    onProvider(body, { ...ctx, options: { ...options, pirtenRedactionEnabled: false, pirtenOutputLimitEnabled: false } }),
+    undefined,
+  )
   assert.equal(onProvider({ input: [{ type: "compaction" }, ...body.input] }, ctx), undefined)
   const opaque = { type: "reasoning", encrypted_content: "Bearer " + sample }
   assert.deepEqual(onProvider({ input: [opaque] }, ctx).input, [opaque])
@@ -108,10 +162,14 @@ test("Pirten chat and short requests without folding are sanitized; logs omit va
   const previous = console.log
   try {
     console.log = line => logs.push(line)
-    const config = { ...ctx, options: { ...options, logCompactions: true, callProviders: [] } }
+    const config = { ...ctx, options: { ...options, logCompactions: true, pirtenOutputLimitEnabled: false } }
     const messages = [{ role: "tool", content: "TOKEN=" + sample }]
     assert.equal(onProvider({ messages }, { ...config, protocol: "chat" }).messages[0].content, "TOKEN=[REDACTED_TOKEN]")
     assert.equal(onProvider({ input: "plain text" }, config), undefined)
+    assert.equal(
+      onProvider({ input: [{ type: "function_call_output", output: '{"token":"[REDACTED_TOKEN]"}' }] }, config),
+      undefined,
+    )
     assert.equal(logs.length, 1)
     assert.ok(!logs.join("").includes(sample))
   } finally {

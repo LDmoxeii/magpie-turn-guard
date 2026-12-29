@@ -31,59 +31,12 @@ usage() {
   ./ctl.sh status                查看插件当前状态与网关调用统计
   ./ctl.sh mode <checkpoint|handoff> [maxTurns] [keepTurns]
                                  快捷切换「锚点摘要压缩 (checkpoint)」或「轻量新会话交接 (handoff)」
-  ./ctl.sh sync-headers [供应商ID...]
-                                 为「按调用轮换」供应商写入 8 个会话轮换请求头模板（默认按当前配置或 pirten，热加载生效）
   ./ctl.sh clear-headers [供应商ID...]
-                                 清理写入的 8 个会话轮换请求头模板
+                                 清理旧版写入的 8 个会话轮换请求头模板（省略供应商 ID 时自动清理所有残留）
   ./ctl.sh pack [输出路径.zip]    打包生成干净无隐私残留的离线分享压缩包 (.zip)
   ./ctl.sh uninstall [--purge]   卸载插件并自动清理全部配置与缓存残留；
                                  加 --purge 会连同当前插件源码目录一并彻底删除
 EOF
-}
-
-resolve_call_providers() {
-  python3 - "$MAGPIE_BIN" "$PLUGIN_DIR" "$PLUGIN_NAME" <<'PY'
-import json, subprocess, sys
-magpie_bin, plugin_dir, plugin_name = sys.argv[1:4]
-providers = []
-try:
-    out = subprocess.check_output([magpie_bin, "plugin", "list", "--json"], text=True, stderr=subprocess.DEVNULL)
-    data = json.loads(out)
-    for p in data.get("plugins") or []:
-        spec = str(p.get("spec", ""))
-        if spec == plugin_name or spec.rstrip("/") == plugin_dir.rstrip("/") or spec.endswith("/" + plugin_name):
-            opts = p.get("options") or {}
-            raw = opts.get("callProviders")
-            if isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, str) and item.strip():
-                        providers.append(item.strip())
-            break
-except Exception:
-    pass
-if not providers:
-    providers = ["pirten"]
-seen = set()
-for pid in providers:
-    low = pid.lower()
-    if low not in seen:
-        seen.add(low)
-        print(pid)
-PY
-}
-
-sync_provider_headers() {
-  local pid="$1"
-  "$MAGPIE_BIN" provider set "$pid" \
-    'header.Session-Id=${threadId}' \
-    'header.Session_id=${threadId}' \
-    'header.Conversation_id=${threadId}' \
-    'header.Thread-Id=${threadId}' \
-    'header.X-Codex-Session-Id=${threadId}' \
-    'header.X-Client-Request-Id=${threadId}' \
-    'header.X-Codex-Window-Id=${threadId}:0' \
-    'header.X-Codex-Turn-Metadata={"session_id":"${threadId}","thread_id":"${threadId}","window_id":"${threadId}:0"}'
-  echo "✓ 已为供应商 ${pid} 同步 8 个会话轮换请求头（Magpie 热加载生效，无需重启）。"
 }
 
 clear_provider_headers() {
@@ -101,12 +54,15 @@ clear_provider_headers() {
 }
 
 clean_synced_headers_only() {
-  python3 - "$MAGPIE_BIN" "$MAGPIE_CFG_DIR" <<'PY'
+  local verbose="${1:-0}"
+  python3 - "$MAGPIE_BIN" "$MAGPIE_CFG_DIR" "$verbose" <<'PY'
 import json, os, subprocess, sys
 
-magpie_bin, cfg_dir = sys.argv[1:3]
+magpie_bin, cfg_dir, verbose = sys.argv[1:4]
 prov_file = os.path.join(cfg_dir, "providers.json")
 if not os.path.isfile(prov_file):
+    if verbose == "1":
+        print("✓ 未发现旧版会话轮换请求头残留。")
     sys.exit(0)
 
 EXPECTED_HEADERS = {
@@ -134,6 +90,7 @@ try:
                 item = dict(v)
                 item.setdefault("id", k)
                 items.append(item)
+    cleaned = False
     for item in items:
         pid = str(item.get("id") or "").strip()
         hdrs = item.get("headers") if isinstance(item.get("headers"), dict) else {}
@@ -145,6 +102,11 @@ try:
                 args.append(f"header.{hk}=")
         if args:
             subprocess.run([magpie_bin, "provider", "set", pid, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if verbose == "1":
+                print(f"✓ 已清理供应商 {pid} 残留的 {len(args)} 个旧版会话轮换请求头。")
+            cleaned = True
+    if verbose == "1" and not cleaned:
+        print("✓ 未发现旧版会话轮换请求头残留。")
 except Exception:
     pass
 PY
@@ -243,16 +205,9 @@ subprocess.run([magpie_bin, "plugin", "options", name, json.dumps(opts, ensure_a
 PY
     ;;
   sync-headers)
-    shift || true
-    if [ "$#" -gt 0 ]; then
-      for pid in "$@"; do
-        sync_provider_headers "$pid"
-      done
-    else
-      while IFS= read -r pid; do
-        [ -n "$pid" ] && sync_provider_headers "$pid"
-      done < <(resolve_call_providers)
-    fi
+    echo "✗ sync-headers 已在 v1.3.12 移除（Pirten 官方不建议篡改会话请求头）。" >&2
+    echo "  如旧版曾同步过轮换请求头，请执行 ./ctl.sh clear-headers 清理。" >&2
+    exit 1
     ;;
   clear-headers)
     shift || true
@@ -261,9 +216,7 @@ PY
         clear_provider_headers "$pid"
       done
     else
-      while IFS= read -r pid; do
-        [ -n "$pid" ] && clear_provider_headers "$pid"
-      done < <(resolve_call_providers)
+      clean_synced_headers_only 1
     fi
     ;;
   status)
@@ -293,13 +246,10 @@ opts = found.get("options") or {
     "mode": "checkpoint (默认)",
     "maxTurns": 85,
     "keepRecentTurns": 30,
-    "callPolicyVersion": 2,
-    "callRotateMinutes": 0,
-    "callRotateTurns": 60,
-    "callFoldKeepTurns": 20,
-    "callFoldTokenBudget": 240000,
+    "pirtenGuardEnabled": True,
+    "pirtenRedactionEnabled": True,
+    "pirtenOutputLimitEnabled": True,
     "tokenProviders": ["openminds"],
-    "callProviders": ["pirten"],
     "providers": ["xingchiapi"],
 }
 print(f"当前配置: {json.dumps(opts, ensure_ascii=False)}")
@@ -314,45 +264,46 @@ EXPECTED_HEADERS = {
     "X-Codex-Window-Id": "${threadId}:0",
     "X-Codex-Turn-Metadata": '{"session_id":"${threadId}","thread_id":"${threadId}","window_id":"${threadId}:0"}',
 }
-call_providers = opts.get("callProviders")
-if not isinstance(call_providers, list):
-    call_providers = ["pirten"]
-call_providers = [p.strip() for p in call_providers if isinstance(p, str) and p.strip()]
+pirten_guard = opts.get("pirtenGuardEnabled")
+if pirten_guard is None:
+    pirten_guard = opts.get("callGuardEnabled", True)
+pirten_guard = pirten_guard is not False
+providers = [str(p).strip().lower() for p in (opts.get("providers") or []) if isinstance(p, str)]
+pirten_selected = "*" in providers or "pirten" in providers
 prov_file = os.path.join(cfg_dir, "providers.json")
-if call_providers and os.path.isfile(prov_file):
+residual = []
+if os.path.isfile(prov_file):
     try:
         with open(prov_file, "r", encoding="utf-8") as f:
             pdata = json.load(f)
         raw_provs = pdata.get("providers") if isinstance(pdata, dict) else pdata
-        prov_map = {}
+        items = []
         if isinstance(raw_provs, list):
-            for item in raw_provs:
-                if isinstance(item, dict) and isinstance(item.get("id"), str):
-                    prov_map[item["id"].strip().lower()] = item
+            items = [x for x in raw_provs if isinstance(x, dict)]
         elif isinstance(raw_provs, dict):
             for k, item in raw_provs.items():
                 if isinstance(item, dict):
-                    prov_map[str(item.get("id") or k).strip().lower()] = item
-        statuses = []
-        for pid in call_providers:
-            p = prov_map.get(pid.lower())
-            if not p:
-                statuses.append(f"{pid} (未在 Magpie 中找到)")
-                continue
-            hdrs = p.get("headers") if isinstance(p.get("headers"), dict) else {}
+                    entry = dict(item)
+                    entry.setdefault("id", k)
+                    items.append(entry)
+        total = len(EXPECTED_HEADERS)
+        for item in items:
+            pid = str(item.get("id") or "").strip()
+            hdrs = item.get("headers") if isinstance(item.get("headers"), dict) else {}
             hdrs_ci = {k.lower(): v for k, v in hdrs.items() if isinstance(k, str)}
             matched = sum(1 for hk, hv in EXPECTED_HEADERS.items() if hdrs_ci.get(hk.lower()) == hv)
-            total = len(EXPECTED_HEADERS)
-            if matched == total:
-                statuses.append(f"{pid} ✓ 已同步 ({matched}/{total})")
-            elif matched == 0:
-                statuses.append(f"{pid} ⚠ 未同步 (0/{total})，请执行 ./ctl.sh sync-headers {pid}")
-            else:
-                statuses.append(f"{pid} ⚠ 部分同步 ({matched}/{total})，请执行 ./ctl.sh sync-headers {pid}")
-        if statuses:
-            print("请求头同步: " + "；".join(statuses))
+            if pid and matched > 0:
+                residual.append(f"{pid} ({matched}/{total})")
     except Exception:
         pass
+if residual:
+    print("旧请求头残留: ⚠ " + "、".join(residual) + "，请执行 ./ctl.sh clear-headers 清理")
+elif pirten_selected and pirten_guard:
+    red = "开" if opts.get("pirtenRedactionEnabled", True) is not False else "关"
+    out_lim = "开" if opts.get("pirtenOutputLimitEnabled", True) is not False else "关"
+    print(f"Pirten 状态: ✓ 合规保护已启用（不折叠/不轮换/无旧请求头残留；脱敏={red}，65535输出上限={out_lim}）")
+else:
+    print("Pirten 状态: 未启用（无旧请求头残留）")
 PY
     ;;
   pack)

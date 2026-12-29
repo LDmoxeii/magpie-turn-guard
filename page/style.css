@@ -274,64 +274,21 @@ input[type="text"] {
   border-color: #14b8a6;
   background: rgba(20, 184, 166, 0.14);
 }
-.call-policy .chip.selected {
-  border-color: #f59e0b;
-  background: rgba(245, 158, 11, 0.14);
+.pirten-policy .chip.selected {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
 }
-.header-sync-box {
+.pirten-guide {
   margin-top: 14px;
-  padding: 12px 14px;
+  padding: 11px 13px;
   border-radius: 10px;
-  border: 1px solid rgba(245, 158, 11, 0.34);
-  background: rgba(245, 158, 11, 0.06);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  background: rgba(16, 185, 129, 0.06);
 }
-.call-qual-hint {
-  margin-top: 8px;
-}
-.header-sync-head {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px 12px;
-}
-.header-sync-title {
+.pirten-guide-title {
   font-size: 12.5px;
   font-weight: 600;
-}
-.header-sync-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.btn-compact {
-  padding: 4px 10px;
-  font-size: 12px;
-  border-radius: 7px;
-}
-.copy-status {
-  font-size: 12px;
-  color: #10b981;
-}
-.copy-status.is-error {
-  color: #ef4444;
-}
-.cmd-preview {
-  margin: 8px 0 6px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  border: 1px solid rgba(128, 128, 128, 0.24);
-  background: rgba(128, 128, 128, 0.08);
-  overflow-x: auto;
-  font-size: 11.5px;
-  line-height: 1.45;
-  user-select: all;
-}
-.cmd-preview code {
-  padding: 0;
-  background: transparent;
-  font-size: inherit;
-  white-space: pre;
+  margin-bottom: 4px;
 }
 .actions-bar {
   display: flex;

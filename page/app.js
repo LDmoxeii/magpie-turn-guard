@@ -2,25 +2,16 @@ const DEFAULTS = {
   enabled: true,
   turnGuardEnabled: true,
   openMindsEnabled: true,
-  callGuardEnabled: true,
+  pirtenGuardEnabled: true,
   tokenProviders: ["openminds"],
-  callProviders: ["pirten"],
   mode: "checkpoint",
   maxTurns: 85,
   keepRecentTurns: 30,
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
-  callPolicyVersion: 3,
-  callRotateMinutes: 0,
-  callRotateTurns: 75,
-  pirtenQualityAssistEnabled: true,
   pirtenRedactionEnabled: true,
   pirtenOutputLimitEnabled: true,
-  callFoldEnabled: true,
-  callFoldMaxTurns: 80,
-  callFoldKeepTurns: 20,
-  callFoldTokenBudget: 240000,
   providers: ["xingchiapi"],
   hostPatterns: ["xingchiapi.com"],
   rotateCacheKey: true,
@@ -32,26 +23,26 @@ const KNOWN_PROVIDER_HOSTS = {
   xingchiapi: ["xingchiapi.com"],
 }
 
+const LEGACY_OPTION_KEYS = [
+  "callGuardEnabled",
+  "callProviders",
+  "callPolicyVersion",
+  "callRotateMinutes",
+  "callRotateTurns",
+  "pirtenComplianceMode",
+  "pirtenQualityAssistEnabled",
+  "callFoldEnabled",
+  "callFoldMaxTurns",
+  "callFoldKeepTurns",
+  "callFoldTokenBudget",
+]
+
 const MIN_SAVE_INTERVAL_MS = 1150
 const INPUT_DEBOUNCE_MS = 650
-const CALL_SYNC_HEADER_ARGS = [
-  "'header.Session-Id=${threadId}'",
-  "'header.Session_id=${threadId}'",
-  "'header.Conversation_id=${threadId}'",
-  "'header.Thread-Id=${threadId}'",
-  "'header.X-Codex-Session-Id=${threadId}'",
-  "'header.X-Client-Request-Id=${threadId}'",
-  "'header.X-Codex-Window-Id=${threadId}:0'",
-  `'header.X-Codex-Turn-Metadata={"session_id":"\${threadId}","thread_id":"\${threadId}","window_id":"\${threadId}:0"}'`,
-]
 
 let knownProviders = []
 let tokenProviders = new Set()
-let callProviders = new Set()
 let currentMaxDigestChars = DEFAULTS.maxDigestChars
-let currentCallFoldMaxTurns = DEFAULTS.callFoldMaxTurns
-let currentCallFoldKeepTurns = DEFAULTS.callFoldKeepTurns
-let currentCallFoldTokenBudget = DEFAULTS.callFoldTokenBudget
 let lastSaveAt = 0
 let saveTimer = null
 let saveInFlight = false
@@ -60,8 +51,6 @@ let pendingNormalize = false
 let lastSavedSerialized = ""
 let toastTimer = null
 let badgeTimer = null
-let copyStatusTimer = null
-let currentSyncCommand = ""
 
 function parseList(str, fallback = null) {
   const seen = new Set()
@@ -212,92 +201,6 @@ function syncModeUI() {
   const budget = tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget)
   document.getElementById("token-hint").textContent =
     `以 OpenMinds 的 32 万上限为例，预留 ${(320000 - budget) / 10000} 万 token。`
-  const parsedCallMinutes = parseInt(document.getElementById("call-rotate-minutes").value, 10)
-  const callMinutes = Number.isFinite(parsedCallMinutes)
-    ? (parsedCallMinutes <= 0 ? 0 : Math.max(15, Math.min(360, parsedCallMinutes)))
-    : DEFAULTS.callRotateMinutes
-  const parsedCallTurns = parseInt(document.getElementById("call-rotate-turns").value, 10)
-  const callTurns = Number.isFinite(parsedCallTurns)
-    ? Math.max(15, Math.min(85, parsedCallTurns))
-    : DEFAULTS.callRotateTurns
-  const keepMin = Math.max(15, Math.min(currentCallFoldKeepTurns, Math.max(15, 96 - callTurns)))
-  const keepMax = keepMin + callTurns - 1
-  document.getElementById("call-time-hint").textContent =
-    callMinutes <= 0
-      ? "已关闭定时切分（推荐），避免健康会话在未满 15 轮时被时钟提前切碎。"
-      : `从会话创建起每满 ${callMinutes} 分钟兜底轮换（当前段未满 15 轮前暂缓切换）。`
-  document.getElementById("call-turn-hint").textContent =
-    `每满 ${callTurns} 轮切换会话标识（推荐 75 轮，减少短尾段并留出 25 次重试余量）。`
-  document.getElementById("call-fold-label").textContent =
-    `长会话在轮换边界自动折叠历史（每段保持 ${keepMin}..${keepMax} 轮并保留真实用户提问，超 ${Math.round(currentCallFoldTokenBudget / 10000)} 万 token 时紧急兜底且不切新会话）`
-}
-
-function quoteShellArg(raw) {
-  const text = String(raw || "").trim()
-  if (/^[A-Za-z0-9._-]+$/.test(text)) return text
-  return `'${text.replace(/'/g, "'\\''")}'`
-}
-
-function buildSyncHeadersCommand(targetIds) {
-  const list = targetIds.length ? targetIds : ["pirten"]
-  return list
-    .map((pid) => `magpie provider set ${quoteShellArg(pid)} \\\n  ${CALL_SYNC_HEADER_ARGS.join(" \\\n  ")}`)
-    .join("\n\n")
-}
-
-function renderCallSyncCommand(choices, active) {
-  const selectedIds = []
-  for (const provider of choices) {
-    const key = provider.id.toLowerCase()
-    if ((active.has("*") || active.has(key)) && getPolicyForKey(key) === "call") {
-      selectedIds.push(provider.id)
-    }
-  }
-  const fallbackIds = selectedIds.length
-    ? selectedIds
-    : Array.from(callProviders).filter(Boolean)
-  currentSyncCommand = buildSyncHeadersCommand(fallbackIds)
-  const codeEl = document.getElementById("call-sync-cmd")
-  if (codeEl) codeEl.textContent = currentSyncCommand
-}
-
-async function copyText(text) {
-  if (typeof magpie !== "undefined" && typeof magpie.copy === "function") {
-    await magpie.copy(text)
-    return true
-  }
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    await navigator.clipboard.writeText(text)
-    return true
-  }
-  const ta = document.createElement("textarea")
-  ta.value = text
-  ta.setAttribute("readonly", "")
-  ta.style.position = "fixed"
-  ta.style.opacity = "0"
-  document.body.appendChild(ta)
-  ta.select()
-  const ok = document.execCommand("copy")
-  document.body.removeChild(ta)
-  return ok
-}
-
-function showCopyStatus(msg, isError = false) {
-  const el = document.getElementById("copy-sync-status")
-  if (!el) return
-  if (copyStatusTimer) {
-    clearTimeout(copyStatusTimer)
-    copyStatusTimer = null
-  }
-  el.textContent = msg
-  el.className = isError ? "copy-status is-error" : "copy-status"
-  if (msg) {
-    copyStatusTimer = setTimeout(() => {
-      el.textContent = ""
-      el.className = "copy-status"
-      copyStatusTimer = null
-    }, 2400)
-  }
 }
 
 function tokenSetting(id, fallback) {
@@ -307,8 +210,8 @@ function tokenSetting(id, fallback) {
 }
 
 function getPolicyForKey(key) {
+  if (key === "pirten") return "pirten"
   if (tokenProviders.has(key)) return "token"
-  if (callProviders.has(key)) return "call"
   return "turn"
 }
 
@@ -322,10 +225,10 @@ function selectProvider(provider, targetPolicy, selected, choices) {
     ids = ids.filter(id => id.toLowerCase() !== key)
   } else {
     if (!active) ids.push(provider.id)
-    tokenProviders.delete(key)
-    callProviders.delete(key)
-    if (targetPolicy === "token") tokenProviders.add(key)
-    else if (targetPolicy === "call") callProviders.add(key)
+    if (key !== "pirten") {
+      tokenProviders.delete(key)
+      if (targetPolicy === "token") tokenProviders.add(key)
+    }
   }
   field.value = ids.join(", ")
   if (selected || !active) {
@@ -335,9 +238,14 @@ function selectProvider(provider, targetPolicy, selected, choices) {
   const policyLabel = {
     token: "按 token 压缩",
     turn: "按轮数压缩",
-    call: "按调用轮换",
+    pirten: "Pirten 合规保护",
   }[targetPolicy]
-  scheduleSave({ immediate: true, reason: selected ? `已移除 ${provider.id}` : `${provider.id} 已设为${policyLabel}` })
+  const reason = selected
+    ? `已移除 ${provider.id}`
+    : targetPolicy === "pirten"
+      ? "已启用 Pirten 合规保护"
+      : `${provider.id} 已设为${policyLabel}`
+  scheduleSave({ immediate: true, reason })
 }
 
 function renderProviderChips() {
@@ -352,17 +260,19 @@ function renderProviderChips() {
   for (const id of ids) {
     if (id !== "*" && !byId.has(id.toLowerCase())) byId.set(id.toLowerCase(), { id })
   }
-  const choices = Array.from(byId.values())
+  const allChoices = Array.from(byId.values())
+  const nonPirtenChoices = allChoices.filter(provider => provider.id.toLowerCase() !== "pirten")
+  const pirtenChoice = byId.get("pirten") || { id: "pirten" }
   const groups = [
-    { policy: "token", boxId: "token-provider-chips", countId: "token-count" },
-    { policy: "turn", boxId: "provider-chips", countId: "turn-count" },
-    { policy: "call", boxId: "call-provider-chips", countId: "call-count" },
+    { policy: "token", boxId: "token-provider-chips", countId: "token-count", list: nonPirtenChoices },
+    { policy: "turn", boxId: "provider-chips", countId: "turn-count", list: nonPirtenChoices },
+    { policy: "pirten", boxId: "pirten-provider-chips", countId: "pirten-count", list: [pirtenChoice] },
   ]
   for (const group of groups) {
     const box = document.getElementById(group.boxId)
     box.replaceChildren()
     let count = 0
-    for (const provider of choices) {
+    for (const provider of group.list) {
       const key = provider.id.toLowerCase()
       const assigned = active.has("*") || active.has(key)
       const selected = assigned && getPolicyForKey(key) === group.policy
@@ -373,46 +283,18 @@ function renderProviderChips() {
       button.setAttribute("aria-pressed", String(selected))
       button.textContent = provider.name && provider.name !== provider.id ? `${provider.name} (${provider.id})` : provider.id
       button.title = selected ? "取消选择" : assigned ? "从其他策略移到这里" : "加入当前策略"
-      button.addEventListener("click", () => selectProvider(provider, group.policy, selected, choices))
+      button.addEventListener("click", () => selectProvider(provider, group.policy, selected, allChoices))
       box.appendChild(button)
     }
     document.getElementById(group.countId).textContent = `已选 ${count} 家`
-    if (!choices.length) box.textContent = "可在通用设置中手动添加供应商 ID。"
+    if (!group.list.length) box.textContent = "可在通用设置中手动添加供应商 ID。"
   }
-  renderCallSyncCommand(choices, active)
 }
 
 function fillForm(raw) {
   const src = raw && typeof raw === "object" ? raw : {}
-  const isPreviousCallDefaults =
-    Number(src.callPolicyVersion) === 2 &&
-    parseInt(String(src.callRotateMinutes ?? ""), 10) === 0 &&
-    parseInt(String(src.callRotateTurns ?? ""), 10) === 60
-  const isLegacyCallDefaults =
-    !src.callPolicyVersion &&
-    parseInt(String(src.callRotateMinutes ?? ""), 10) === 15 &&
-    parseInt(String(src.callRotateTurns ?? ""), 10) === 20
-  const isLegacyFoldDefaults =
-    isLegacyCallDefaults &&
-    parseInt(String(src.callFoldKeepTurns ?? ""), 10) === 30 &&
-    parseInt(String(src.callFoldTokenBudget ?? ""), 10) === 200000
-  const o = {
-    ...DEFAULTS,
-    ...src,
-    ...(isLegacyCallDefaults ? {
-      callPolicyVersion: DEFAULTS.callPolicyVersion,
-      callRotateMinutes: DEFAULTS.callRotateMinutes,
-      callRotateTurns: DEFAULTS.callRotateTurns,
-    } : {}),
-    ...(isPreviousCallDefaults ? {
-      callPolicyVersion: DEFAULTS.callPolicyVersion,
-      callRotateTurns: DEFAULTS.callRotateTurns,
-    } : {}),
-    ...(isLegacyFoldDefaults ? {
-      callFoldKeepTurns: DEFAULTS.callFoldKeepTurns,
-      callFoldTokenBudget: DEFAULTS.callFoldTokenBudget,
-    } : {}),
-  }
+  const hasLegacyKeys = LEGACY_OPTION_KEYS.some(key => Object.prototype.hasOwnProperty.call(src, key))
+  const o = { ...DEFAULTS, ...src }
   const mode = o.mode === "handoff" ? "handoff" : "checkpoint"
   document.getElementById("enabled-toggle").checked = o.enabled !== false && o.mode !== "paused"
   document.getElementById("turn-guard-toggle").checked = o.turnGuardEnabled !== false
@@ -423,47 +305,32 @@ function fillForm(raw) {
   document.getElementById("handoff-keep").value = o.handoffKeepTurns
   document.getElementById("token-budget").value = o.openMindsTokenBudget / 10000
   document.getElementById("token-step").value = o.openMindsFoldStep / 10000
-  document.getElementById("call-guard-toggle").checked = o.callGuardEnabled !== false
-  document.getElementById("call-rotate-minutes").value = o.callRotateMinutes
-  document.getElementById("call-rotate-turns").value = o.callRotateTurns
-  document.getElementById("pirten-quality-assist-toggle").checked = o.pirtenQualityAssistEnabled !== false
+  const pirtenGuardEnabled = src.pirtenGuardEnabled !== undefined
+    ? src.pirtenGuardEnabled !== false
+    : src.callGuardEnabled !== false
+  document.getElementById("pirten-guard-toggle").checked = pirtenGuardEnabled
   document.getElementById("pirten-redaction-toggle").checked = o.pirtenRedactionEnabled !== false
   document.getElementById("pirten-output-limit-toggle").checked = o.pirtenOutputLimitEnabled !== false
-  document.getElementById("call-fold-toggle").checked = o.callFoldEnabled !== false
   document.getElementById("rotate-cache-key").checked = o.rotateCacheKey !== false
   document.getElementById("log-compactions").checked = o.logCompactions !== false
   const parsedDigest = parseInt(String(o.maxDigestChars ?? ""), 10)
   currentMaxDigestChars = Number.isFinite(parsedDigest)
     ? Math.max(2000, Math.min(60000, parsedDigest))
     : DEFAULTS.maxDigestChars
-  const parsedCallFoldMax = parseInt(String(o.callFoldMaxTurns ?? ""), 10)
-  currentCallFoldMaxTurns = Number.isFinite(parsedCallFoldMax)
-    ? Math.max(20, Math.min(200, parsedCallFoldMax))
-    : DEFAULTS.callFoldMaxTurns
-  const parsedCallFoldKeep = parseInt(String(o.callFoldKeepTurns ?? ""), 10)
-  currentCallFoldKeepTurns = Number.isFinite(parsedCallFoldKeep)
-    ? Math.max(15, Math.min(Math.max(15, Math.min(45, currentCallFoldMaxTurns - 10)), parsedCallFoldKeep))
-    : DEFAULTS.callFoldKeepTurns
-  const parsedCallFoldBudget = parseInt(String(o.callFoldTokenBudget ?? ""), 10)
-  currentCallFoldTokenBudget = Number.isFinite(parsedCallFoldBudget)
-    ? Math.max(100000, Math.min(320000, parsedCallFoldBudget))
-    : DEFAULTS.callFoldTokenBudget
   const providers = Array.isArray(o.providers) ? o.providers : DEFAULTS.providers
   document.getElementById("providers-input").value = providers.join(", ")
   document.getElementById("token-guard-toggle").checked = o.openMindsEnabled !== false
   const tokenIds = Array.isArray(o.tokenProviders) ? o.tokenProviders : DEFAULTS.tokenProviders
-  tokenProviders = new Set(tokenIds.filter(id => typeof id === "string").map(id => id.trim().toLowerCase()))
-  const callIds = Array.isArray(o.callProviders) ? o.callProviders : DEFAULTS.callProviders
-  callProviders = new Set(
-    callIds
+  tokenProviders = new Set(
+    tokenIds
       .filter(id => typeof id === "string" && id.trim())
       .map(id => id.trim().toLowerCase())
-      .filter(id => !tokenProviders.has(id))
+      .filter(id => id !== "pirten")
   )
   document.getElementById("hosts-input").value = (Array.isArray(o.hostPatterns) ? o.hostPatterns : DEFAULTS.hostPatterns).join(", ")
   syncModeUI()
   renderProviderChips()
-  return isLegacyCallDefaults || isLegacyFoldDefaults || isPreviousCallDefaults
+  return hasLegacyKeys
 }
 
 function collectForm() {
@@ -473,14 +340,6 @@ function collectForm() {
   const maxTurns = Math.max(20, Math.min(98, parseInt(document.getElementById("max-turns").value, 10) || 85))
   const keepRecentTurns = Math.max(4, Math.min(maxTurns - 5, parseInt(document.getElementById("keep-recent").value, 10) || 30))
   const handoffKeepTurns = Math.max(4, Math.min(maxTurns - 5, parseInt(document.getElementById("handoff-keep").value, 10) || 12))
-  const parsedCallMinutes = parseInt(document.getElementById("call-rotate-minutes").value, 10)
-  const callRotateMinutes = Number.isFinite(parsedCallMinutes)
-    ? (parsedCallMinutes <= 0 ? 0 : Math.max(15, Math.min(360, parsedCallMinutes)))
-    : DEFAULTS.callRotateMinutes
-  const parsedCallTurns = parseInt(document.getElementById("call-rotate-turns").value, 10)
-  const callRotateTurns = Number.isFinite(parsedCallTurns)
-    ? Math.max(15, Math.min(85, parsedCallTurns))
-    : DEFAULTS.callRotateTurns
   const providers = parseList(document.getElementById("providers-input").value)
   const rawHosts = parseList(document.getElementById("hosts-input").value)
   const hostPatterns = []
@@ -491,26 +350,17 @@ function collectForm() {
   return {
     enabled,
     turnGuardEnabled: document.getElementById("turn-guard-toggle").checked,
-    callGuardEnabled: document.getElementById("call-guard-toggle").checked,
+    pirtenGuardEnabled: document.getElementById("pirten-guard-toggle").checked,
     mode,
     maxTurns,
     keepRecentTurns,
     handoffKeepTurns,
     openMindsEnabled: document.getElementById("token-guard-toggle").checked,
     tokenProviders: Array.from(tokenProviders),
-    callProviders: Array.from(callProviders),
     openMindsTokenBudget: tokenSetting("token-budget", DEFAULTS.openMindsTokenBudget),
     openMindsFoldStep: tokenSetting("token-step", DEFAULTS.openMindsFoldStep),
-    callPolicyVersion: DEFAULTS.callPolicyVersion,
-    callRotateMinutes,
-    callRotateTurns,
-    pirtenQualityAssistEnabled: document.getElementById("pirten-quality-assist-toggle").checked,
     pirtenRedactionEnabled: document.getElementById("pirten-redaction-toggle").checked,
     pirtenOutputLimitEnabled: document.getElementById("pirten-output-limit-toggle").checked,
-    callFoldEnabled: document.getElementById("call-fold-toggle").checked,
-    callFoldMaxTurns: currentCallFoldMaxTurns,
-    callFoldKeepTurns: currentCallFoldKeepTurns,
-    callFoldTokenBudget: currentCallFoldTokenBudget,
     providers,
     hostPatterns,
     rotateCacheKey: document.getElementById("rotate-cache-key").checked,
@@ -726,10 +576,7 @@ async function init() {
   document.getElementById("turn-guard-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
-  document.getElementById("call-guard-toggle").addEventListener("change", () => {
-    scheduleSave({ immediate: true })
-  })
-  document.getElementById("call-fold-toggle").addEventListener("change", () => {
+  document.getElementById("pirten-guard-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
   document.getElementById("pirten-redaction-toggle").addEventListener("change", () => {
@@ -738,17 +585,12 @@ async function init() {
   document.getElementById("pirten-output-limit-toggle").addEventListener("change", () => {
     scheduleSave({ immediate: true })
   })
-  document.getElementById("pirten-quality-assist-toggle").addEventListener("change", () => {
-    scheduleSave({ immediate: true })
-  })
   const fields = [
     "token-budget",
     "token-step",
     "max-turns",
     "keep-recent",
     "handoff-keep",
-    "call-rotate-minutes",
-    "call-rotate-turns",
     "providers-input",
     "hosts-input",
   ]
@@ -771,8 +613,6 @@ async function init() {
           "max-turns": next.maxTurns,
           "keep-recent": next.keepRecentTurns,
           "handoff-keep": next.handoffKeepTurns,
-          "call-rotate-minutes": next.callRotateMinutes,
-          "call-rotate-turns": next.callRotateTurns,
         }[id]
         syncModeUI()
       }
@@ -790,19 +630,6 @@ async function init() {
     fillForm(DEFAULTS)
     scheduleSave({ immediate: true, reason: "reset", normalize: true })
   })
-
-  const copyBtn = document.getElementById("copy-sync-cmd-btn")
-  if (copyBtn) {
-    copyBtn.addEventListener("click", async () => {
-      if (!currentSyncCommand) return
-      try {
-        const ok = await copyText(currentSyncCommand)
-        showCopyStatus(ok ? "已复制 ✓" : "复制失败，请手动选中复制", !ok)
-      } catch {
-        showCopyStatus("复制失败，请手动选中复制", true)
-      }
-    })
-  }
 }
 
 init()

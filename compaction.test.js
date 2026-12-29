@@ -3,50 +3,79 @@ import assert from "node:assert/strict"
 import { onProvider } from "./turn-guard.middleware.js"
 
 const ctx = {
-  provider: { id: "pirten" }, protocol: "responses",
-  options: { providers: ["pirten"], callProviders: ["pirten"], callRotateTurns: 75,
-    callRotateMinutes: 0, callFoldEnabled: false, logCompactions: false },
-}
-function session(input, providerContext = ctx) {
-  const result = onProvider({ prompt_cache_key: "test-thread", input }, providerContext)
-  assert.equal(result.client_metadata.session_id, result.prompt_cache_key)
-  assert.equal(result.client_metadata.thread_id, result.prompt_cache_key)
-  return result.prompt_cache_key
+  provider: { id: "pirten" },
+  protocol: "responses",
+  options: { providers: ["pirten"], logCompactions: false },
 }
 const turn = [{ role: "user", content: "question" }, { role: "assistant", content: "answer" }]
 const history = n => Array(n).fill(turn).flat()
 
-test("Pirten qualification reminders count only the current rotation, before folding", () => {
-  const run = n => onProvider({ input: history(n), prompt_cache_key: "test-thread" }, {
-    ...ctx, options: { ...ctx.options, callFoldEnabled: true },
-  })
-  const first = run(11)
-  assert.match(first.instructions, /若当前任务仍有实质工作/)
-  assert.equal(first.prompt_cache_key, run(15).prompt_cache_key)
-  assert.equal(run(74).instructions, undefined)
-  const rotated = run(75)
-  assert.notEqual(first.prompt_cache_key, rotated.prompt_cache_key)
-  assert.match(rotated.instructions, /若任务确实需要进一步澄清/)
-  assert.match(run(86).instructions, /若当前任务仍有实质工作/)
-  assert.equal(rotated.prompt_cache_key, run(89).prompt_cache_key)
-  assert.equal(run(90).instructions, undefined)
-  assert.match(run(161).instructions, /若当前任务仍有实质工作/)
+test("Pirten never folds history, rotates session metadata, or injects reminders", () => {
+  const clientMetadata = {
+    session_id: "orig-pirten-thread",
+    thread_id: "orig-pirten-thread",
+    "x-codex-turn-metadata": JSON.stringify({ session_id: "orig-pirten-thread", thread_id: "orig-pirten-thread" }),
+  }
+  const longInput = history(92)
+  const body = {
+    model: "gpt-6.3-astra",
+    prompt_cache_key: "orig-pirten-thread",
+    client_metadata: clientMetadata,
+    input: longInput,
+  }
+  const original = structuredClone(body)
+  const legacyNoiseCtx = {
+    ...ctx,
+    options: {
+      ...ctx.options,
+      pirtenComplianceMode: false,
+      callFoldEnabled: true,
+      callRotateTurns: 20,
+      callRotateMinutes: 15,
+      pirtenQualityAssistEnabled: true,
+      maxTurns: 20,
+    },
+  }
+  const result = onProvider(body, legacyNoiseCtx)
+  assert.equal(result.prompt_cache_key, "orig-pirten-thread")
+  assert.deepEqual(result.client_metadata, clientMetadata)
+  assert.equal(result.input, longInput)
+  assert.equal(result.instructions, undefined)
+  assert.equal(result.max_output_tokens, 65535)
+  assert.deepEqual(body, original)
+
+  const zeroMutateCtx = {
+    ...legacyNoiseCtx,
+    options: { ...legacyNoiseCtx.options, pirtenOutputLimitEnabled: false },
+  }
+  assert.equal(onProvider(body, zeroMutateCtx), undefined)
+  assert.equal(onProvider({ ...body, max_output_tokens: 65535 }, legacyNoiseCtx), undefined)
+
+  const turnPolicyCtx = {
+    ...ctx,
+    options: { ...ctx.options, maxTurns: 20, pirtenOutputLimitEnabled: false },
+  }
+  assert.equal(onProvider(body, turnPolicyCtx), undefined)
+  const tokenPolicyCtx = {
+    ...ctx,
+    options: { ...ctx.options, tokenProviders: ["pirten"], openMindsTokenBudget: 100000, pirtenOutputLimitEnabled: false },
+  }
+  assert.equal(onProvider(body, tokenPolicyCtx), undefined)
 })
 
-test("Responses compaction starts a distinct session for non-Pirten call providers", () => {
-  const otherProviderContext = {
-    ...ctx,
-    provider: { id: "other-call-provider" },
-    options: { ...ctx.options, providers: ["other-call-provider"], callProviders: ["other-call-provider"] },
+test("Pirten guard toggle and legacy callGuardEnabled=false disable all Pirten handling", () => {
+  const body = {
+    input: [{ role: "user", content: [{ type: "input_text", text: "Authorization: Bearer secret-token-123456" }] }],
+    max_output_tokens: 4096,
   }
-  const marker = { type: "compaction", encrypted_content: "summary-a" }
-  const after = session([marker], otherProviderContext)
-  assert.notEqual(after, session(history(70), otherProviderContext))
-  assert.equal(after, session([{ ...marker, id: "optional" }, ...history(74)], otherProviderContext))
-  assert.notEqual(after, session([marker, ...history(75)], otherProviderContext))
-  const next = { ...marker, encrypted_content: "summary-b" }
-  assert.notEqual(after, session([marker, next], otherProviderContext))
-  assert.equal(session([next], otherProviderContext), session([marker, next], otherProviderContext))
+  assert.equal(onProvider(body, { ...ctx, options: { ...ctx.options, pirtenGuardEnabled: false } }), undefined)
+  assert.equal(onProvider(body, { ...ctx, options: { ...ctx.options, callGuardEnabled: false } }), undefined)
+  const reEnabled = onProvider(body, {
+    ...ctx,
+    options: { ...ctx.options, callGuardEnabled: false, pirtenGuardEnabled: true },
+  })
+  assert.equal(reEnabled.max_output_tokens, 65535)
+  assert.doesNotMatch(reEnabled.input[0].content[0].text, /secret-token-123456/)
 })
 
 test("Pirten compaction requests pass through without mutating vault references", () => {
@@ -78,7 +107,7 @@ test("ID-only compaction requests also pass through for Pirten", () => {
 test("Pirten compaction requests bypass non-call strategies too", () => {
   const turnGuardContext = {
     ...ctx,
-    options: { ...ctx.options, callProviders: [], maxTurns: 20 },
+    options: { ...ctx.options, maxTurns: 20, tokenProviders: ["pirten"] },
   }
   const body = {
     prompt_cache_key: "pirten-thread-id",
@@ -89,23 +118,44 @@ test("Pirten compaction requests bypass non-call strategies too", () => {
   assert.deepEqual(body, original)
 })
 
-test("ID-only compaction still scopes other providers and reasoning items do not", () => {
-  const otherProviderContext = {
-    ...ctx,
-    provider: { id: "other-call-provider" },
-    options: { ...ctx.options, providers: ["other-call-provider"], callProviders: ["other-call-provider"] },
+test("Non-Pirten providers keep turn-guard and token-guard folding unaffected", () => {
+  const xingchiCtx = {
+    provider: { id: "xingchiapi", origin: "https://api.xingchiapi.com" },
+    protocol: "responses",
+    options: { providers: ["xingchiapi"], maxTurns: 20, keepRecentTurns: 10, logCompactions: false },
   }
-  const marker = { type: "compaction", id: "summary-id" }
-  assert.notEqual(session([marker], otherProviderContext), session([], otherProviderContext))
-  assert.equal(
-    session([marker], otherProviderContext),
-    session([marker, { type: "reasoning", encrypted_content: "other" }], otherProviderContext),
-  )
-  assert.equal(session([], otherProviderContext), session([{ type: "compaction" }], otherProviderContext))
-})
+  const folded = onProvider({ prompt_cache_key: "xc-thread", max_output_tokens: 4096, input: history(25) }, xingchiCtx)
+  assert.ok(folded && folded.input.length < history(25).length)
+  assert.notEqual(folded.prompt_cache_key, "xc-thread")
+  assert.equal(folded.max_output_tokens, 4096)
 
-test("Pirten requests without compaction still rotate by call count", () => {
-  assert.notEqual(session(history(75)), session(history(74)))
+  const chatFolded = onProvider({ messages: history(25) }, { ...xingchiCtx, protocol: "chat" })
+  assert.ok(chatFolded && chatFolded.messages.length < history(25).length)
+
+  const omniaiCtx = {
+    provider: { id: "omniai", origin: "https://sub.omniai.cc" },
+    protocol: "responses",
+    options: { providers: ["omniai"], maxTurns: 20, keepRecentTurns: 10, logCompactions: false },
+  }
+  const omniaiInput = [
+    { role: "user", content: [{ type: "input_text", text: "Authorization: Bearer keep-for-omniai-123456" }] },
+    ...history(25),
+  ]
+  const omniaiFolded = onProvider({ prompt_cache_key: "oa-thread", max_output_tokens: 4096, input: omniaiInput }, omniaiCtx)
+  assert.ok(omniaiFolded && omniaiFolded.input.length < omniaiInput.length)
+  assert.equal(omniaiFolded.max_output_tokens, 4096)
+  assert.ok(JSON.stringify(omniaiFolded).includes("keep-for-omniai-123456"))
+
+  const bigTurn = [{ role: "user", content: "q".repeat(12000) }, { role: "assistant", content: "a".repeat(12000) }]
+  const openMindsInput = Array(40).fill(bigTurn).flat()
+  const openMindsCtx = {
+    provider: { id: "openminds" },
+    protocol: "responses",
+    options: { providers: ["openminds"], tokenProviders: ["openminds"], openMindsTokenBudget: 100000, logCompactions: false },
+  }
+  const tokenFolded = onProvider({ prompt_cache_key: "om-thread", input: openMindsInput }, openMindsCtx)
+  assert.ok(tokenFolded && tokenFolded.input.length < openMindsInput.length)
+  assert.equal(tokenFolded.max_output_tokens, undefined)
 })
 
 test("Pirten sets the Responses output budget without modifying client input", () => {
@@ -114,23 +164,28 @@ test("Pirten sets the Responses output budget without modifying client input", (
     if (limit !== undefined) body.max_output_tokens = limit
     const original = structuredClone(body)
     const result = onProvider(body, ctx)
-    assert.equal(result.max_output_tokens, 65535)
-    assert.equal(result.stream, true)
+    if (limit === 65535) {
+      assert.equal(result, undefined)
+    } else {
+      assert.equal(result.max_output_tokens, 65535)
+      assert.equal(result.stream, true)
+    }
     assert.deepEqual(body, original)
   }
 })
 
 test("Output override respects opt-out, provider, protocol and compaction boundaries", () => {
   const body = { input: turn, max_output_tokens: 1024, prompt_cache_key: "test-thread" }
-  const other = { ...ctx, provider: { id: "pirten-other" },
-    options: { ...ctx.options, providers: ["pirten-other"], callProviders: ["pirten-other"] } }
-  assert.equal(onProvider(body, other).max_output_tokens, 1024)
+  const other = {
+    ...ctx,
+    provider: { id: "pirten-other" },
+    options: { ...ctx.options, providers: ["pirten-other"] },
+  }
+  assert.equal(onProvider(body, other), undefined)
   const off = { ...ctx, options: { ...ctx.options, pirtenOutputLimitEnabled: false } }
-  assert.equal(onProvider(body, off).max_output_tokens, 1024)
+  assert.equal(onProvider(body, off), undefined)
   assert.equal(onProvider(body, { ...ctx, path: "/v1/responses/compact" }), undefined)
   assert.equal(onProvider({ ...body, input: [{ type: "compaction" }] }, ctx), undefined)
   const chat = { messages: turn, prompt_cache_key: "test-thread", max_tokens: 1000 }
-  const result = onProvider(chat, { ...ctx, protocol: "chat" })
-  assert.equal(result.max_output_tokens, undefined)
-  assert.equal(result.max_tokens, 1000)
+  assert.equal(onProvider(chat, { ...ctx, protocol: "chat" }), undefined)
 })

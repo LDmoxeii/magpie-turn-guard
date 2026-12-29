@@ -11,19 +11,12 @@ const DEFAULT_OPTIONS = {
   handoffKeepTurns: 12,
   openMindsTokenBudget: 260000,
   openMindsFoldStep: 50000,
-  callGuardEnabled: true,
-  callPolicyVersion: 3,
-  callRotateMinutes: 0,
-  callRotateTurns: 75,
-  pirtenQualityAssistEnabled: true,
+  turnGuardEnabled: true,
+  openMindsEnabled: true,
+  pirtenGuardEnabled: true,
   pirtenRedactionEnabled: true,
   pirtenOutputLimitEnabled: true,
-  callFoldEnabled: true,
-  callFoldMaxTurns: 80,
-  callFoldKeepTurns: 20,
-  callFoldTokenBudget: 240000,
   tokenProviders: ["openminds"],
-  callProviders: ["pirten"],
   providers: ["xingchiapi"],
   hostPatterns: ["xingchiapi.com"],
   rotateCacheKey: true,
@@ -83,89 +76,6 @@ function estimateTokens(value) {
     }
   }
   return tokens
-}
-
-function estimateCallContextTokens(value, parentKey) {
-  if (parentKey === "client_metadata") return 0
-  if (typeof value === "string") {
-    if (parentKey === "encrypted_content") {
-      return Math.min(512, Math.ceil(value.length / 32))
-    }
-    if (value.startsWith("data:image/")) return 1600
-    if (value.startsWith("data:application/")) return 512
-    const len = value.length
-    if (len === 0) return 0
-    const step = Math.max(1, Math.ceil(len / 128))
-    let nonAscii = 0
-    for (let pos = 0; pos < len; pos += step) {
-      if (value.charCodeAt(pos) > 127) nonAscii++
-    }
-    const estNonAscii = Math.min(len, nonAscii * step)
-    const estAscii = len - estNonAscii
-    return Math.ceil(estAscii / 4 + estNonAscii)
-  }
-  if (!value || typeof value !== "object") return 1
-  let tokens = 1
-  if (Array.isArray(value)) {
-    for (let idx = 0; idx < value.length; idx++) {
-      tokens += estimateCallContextTokens(value[idx], "")
-    }
-  } else {
-    const keys = Object.keys(value)
-    for (let idx = 0; idx < keys.length; idx++) {
-      const key = keys[idx]
-      if (key === "client_metadata") continue
-      tokens += 1 + Math.ceil(key.length / 4) + estimateCallContextTokens(value[key], key)
-    }
-  }
-  return tokens
-}
-
-function callTokenBudgetCut(body, turns, protectedItems, baseCutTurns, opts) {
-  const { input, ...settings } = body
-  const budget = opts.callFoldTokenBudget
-  const stepTokens = 60000
-  const minKeptTurns = Math.min(turns.length, 15)
-  const maxAllowedCut = Math.max(0, turns.length - minKeptTurns)
-  const startCut = Math.max(0, Math.min(baseCutTurns, maxAllowedCut))
-
-  let remaining = estimateCallContextTokens(settings, "")
-  const firstModel = turns[0].modelStart
-  for (let index = 0; index < firstModel; index++) {
-    remaining += estimateCallContextTokens(input[index], "")
-  }
-  for (const index of protectedItems) {
-    remaining += estimateCallContextTokens(input[index], "")
-  }
-  let start = startCut > 0 ? turns[startCut - 1].afterToolsEnd + 1 : firstModel
-  const estDigestTokens = Math.ceil(opts.maxDigestChars / 4)
-  if (startCut > 0) remaining += estDigestTokens
-  const costs = []
-  for (let turnIdx = startCut; turnIdx < turns.length; turnIdx++) {
-    const turn = turns[turnIdx]
-    let cost = 0
-    for (; start <= turn.afterToolsEnd; start++) {
-      if (!protectedItems.has(start)) cost += estimateCallContextTokens(input[start], "")
-    }
-    remaining += cost
-    costs.push(cost)
-  }
-  for (; start < input.length; start++) {
-    if (!protectedItems.has(start)) remaining += estimateCallContextTokens(input[start], "")
-  }
-  if (remaining <= budget) return startCut
-
-  let extraCut = 0
-  const maxExtraCut = maxAllowedCut - startCut
-  const initial = remaining
-  if (startCut === 0) remaining += estDigestTokens
-  while (remaining > budget && extraCut < maxExtraCut) {
-    const target = remaining - stepTokens
-    while (remaining > target && extraCut < maxExtraCut) {
-      remaining -= costs[extraCut++]
-    }
-  }
-  return remaining < initial ? startCut + extraCut : startCut
 }
 
 function tokenBudgetCut(body, turns, protectedItems, opts) {
@@ -234,37 +144,9 @@ function resolveOptions(raw) {
   const hostPatterns = Array.isArray(src.hostPatterns)
     ? src.hostPatterns.map(normalizeHostPattern).filter(Boolean)
     : DEFAULT_OPTIONS.hostPatterns
-  const callPolicyVersion = clampInt(src.callPolicyVersion, 1, 1, 99)
-  const isPreviousCallDefaults =
-    callPolicyVersion === 2 &&
-    clampInt(src.callRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 0, 360) === 0 &&
-    clampInt(src.callRotateTurns, -1, -1, 1000) === 60
-  const isLegacyCallDefaults =
-    !src.callPolicyVersion &&
-    clampInt(src.callRotateMinutes, -1, -1, 1000) === 15 &&
-    clampInt(src.callRotateTurns, -1, -1, 1000) === 20
-  const rawCallRotateMinutes = isLegacyCallDefaults
-    ? DEFAULT_OPTIONS.callRotateMinutes
-    : src.callRotateMinutes
-  const parsedCallRotateMinutes = clampInt(rawCallRotateMinutes, DEFAULT_OPTIONS.callRotateMinutes, 0, 360)
-  const callRotateMinutes = parsedCallRotateMinutes === 0 ? 0 : Math.max(15, parsedCallRotateMinutes)
-  const callRotateTurns = clampInt(
-    isLegacyCallDefaults || isPreviousCallDefaults ? DEFAULT_OPTIONS.callRotateTurns : src.callRotateTurns,
-    DEFAULT_OPTIONS.callRotateTurns,
-    15,
-    85
-  )
-  const callFoldMaxTurns = clampInt(src.callFoldMaxTurns, DEFAULT_OPTIONS.callFoldMaxTurns, 20, 200)
-  const isLegacyFoldDefaults =
-    isLegacyCallDefaults &&
-    clampInt(src.callFoldKeepTurns, -1, -1, 1000) === 30 &&
-    clampInt(src.callFoldTokenBudget, -1, -1, 1000000) === 200000
-  const callFoldKeepTurns = clampInt(
-    isLegacyFoldDefaults ? DEFAULT_OPTIONS.callFoldKeepTurns : src.callFoldKeepTurns,
-    DEFAULT_OPTIONS.callFoldKeepTurns,
-    15,
-    Math.max(15, Math.min(45, callFoldMaxTurns - 10))
-  )
+  const pirtenGuardEnabled = src.pirtenGuardEnabled !== undefined
+    ? src.pirtenGuardEnabled !== false
+    : src.callGuardEnabled !== false
   return {
     enabled,
     mode,
@@ -272,30 +154,14 @@ function resolveOptions(raw) {
     keepRecentTurns,
     turnGuardEnabled: src.turnGuardEnabled !== false,
     openMindsEnabled: src.openMindsEnabled !== false,
-    callGuardEnabled: src.callGuardEnabled !== false,
+    pirtenGuardEnabled,
     tokenProviders: Array.isArray(src.tokenProviders)
       ? src.tokenProviders.filter(id => typeof id === "string" && id.trim()).map(id => id.trim().toLowerCase())
       : DEFAULT_OPTIONS.tokenProviders,
-    callProviders: Array.isArray(src.callProviders)
-      ? src.callProviders.filter(id => typeof id === "string" && id.trim()).map(id => id.trim().toLowerCase())
-      : DEFAULT_OPTIONS.callProviders,
     openMindsTokenBudget: clampInt(src.openMindsTokenBudget, DEFAULT_OPTIONS.openMindsTokenBudget, 100000, 300000),
     openMindsFoldStep: clampInt(src.openMindsFoldStep, DEFAULT_OPTIONS.openMindsFoldStep, 10000, 80000),
-    callPolicyVersion: isLegacyCallDefaults || isPreviousCallDefaults ? DEFAULT_OPTIONS.callPolicyVersion : callPolicyVersion,
-    callRotateMinutes,
-    callRotateTurns,
-    pirtenQualityAssistEnabled: src.pirtenQualityAssistEnabled !== false,
     pirtenRedactionEnabled: src.pirtenRedactionEnabled !== false,
     pirtenOutputLimitEnabled: src.pirtenOutputLimitEnabled !== false,
-    callFoldEnabled: src.callFoldEnabled !== false,
-    callFoldMaxTurns,
-    callFoldKeepTurns,
-    callFoldTokenBudget: clampInt(
-      isLegacyFoldDefaults ? DEFAULT_OPTIONS.callFoldTokenBudget : src.callFoldTokenBudget,
-      DEFAULT_OPTIONS.callFoldTokenBudget,
-      100000,
-      320000
-    ),
     providers,
     hostPatterns,
     rotateCacheKey: src.rotateCacheKey !== false,
@@ -309,245 +175,7 @@ function resolvePolicy(ctx, opts) {
     ? ctx.provider.id.trim().toLowerCase()
     : ""
   if (providerId && opts.tokenProviders.includes(providerId)) return "token"
-  if (providerId && opts.callProviders.includes(providerId)) return "call"
   return "turn"
-}
-
-function hashStringBase36(text) {
-  let hash = 2166136261
-  for (let index = 0; index < text.length; index++) {
-    hash ^= text.charCodeAt(index)
-    hash = Math.imul(hash, 16777619)
-  }
-  return (hash >>> 0).toString(36)
-}
-
-function stripCallGuardSuffix(cacheKey) {
-  return cacheKey.replace(/-cg2?-\d+(?:-[0-9a-z]+)?(?:-f\d+)?$/i, "")
-}
-
-function deriveResponsesCacheBase(body, firstModelIdx) {
-  const parts = []
-  if (typeof body.instructions === "string" && body.instructions) {
-    parts.push(body.instructions.slice(0, 1000))
-  }
-  if (typeof body.input === "string" && body.input) {
-    parts.push(cleanInlineText(body.input, 600))
-  } else if (Array.isArray(body.input)) {
-    const limit = firstModelIdx >= 0 ? firstModelIdx : body.input.length
-    let firstUser = ""
-    let firstOther = ""
-    for (let index = 0; index < limit; index++) {
-      const item = body.input[index]
-      if (!item || typeof item !== "object") continue
-      const text = extractPartsText(item.content, 600)
-      if (!text) continue
-      if (item.role === "user") {
-        firstUser = `user:${text}`
-        break
-      }
-      if (!firstOther) firstOther = `${item.role || item.type || ""}:${text}`
-    }
-    if (firstUser) parts.push(firstUser)
-    else if (firstOther) parts.push(firstOther)
-  }
-  const seed = parts.join("\n") || String(body.model || "responses")
-  return `tg-${hashStringBase36(seed)}`
-}
-
-function hash32Avalanche(text, seed) {
-  let hash = (2166136261 ^ (seed >>> 0)) >>> 0
-  for (let index = 0; index < text.length; index++) {
-    hash ^= text.charCodeAt(index)
-    hash = Math.imul(hash, 16777619) >>> 0
-  }
-  hash ^= hash >>> 16
-  hash = Math.imul(hash, 0x85ebca6b) >>> 0
-  hash ^= hash >>> 13
-  hash = Math.imul(hash, 0xc2b2ae35) >>> 0
-  hash ^= hash >>> 16
-  return hash >>> 0
-}
-
-function buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs) {
-  const material = `tg-v1|${String(seedKey || "")}|${String(bucketLabel || "")}`
-  const h1 = hash32Avalanche(material, 0x13579bdf)
-  const h2 = hash32Avalanche(material, 0x2468ace1)
-  const h3 = hash32Avalanche(material, 0x9e3779b9)
-  const h4 = hash32Avalanche(material, 0x7f4a7c15)
-  const baseMs = Number.isFinite(bucketStartMs) ? Math.floor(bucketStartMs) : 0
-  const tsMs = Math.max(0, baseMs - (h1 & 0x3fff))
-  const part1 = (Math.floor(tsMs / 0x10000) >>> 0).toString(16).padStart(8, "0")
-  const part2 = ((tsMs >>> 0) & 0xffff).toString(16).padStart(4, "0")
-  const part3 = (0x7000 | ((h1 >>> 14) & 0x0fff)).toString(16).padStart(4, "0")
-  const part4 = (0x8000 | (h2 & 0x3fff)).toString(16).padStart(4, "0")
-  const part5 =
-    ((h3 >>> 16) & 0xffff).toString(16).padStart(4, "0") +
-    (h4 >>> 0).toString(16).padStart(8, "0")
-  return `${part1}-${part2}-${part3}-${part4}-${part5}`
-}
-
-function extractUuidV7TimestampMs(rawId) {
-  if (typeof rawId !== "string") return null
-  const match = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(rawId.trim())
-  if (!match) return null
-  const ms = parseInt(match[1] + match[2], 16)
-  if (!Number.isFinite(ms) || ms < 1577836800000 || ms > 4102444800000) return null
-  return ms
-}
-
-function parseJsonObjectSafe(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return null
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
-  } catch {
-    return null
-  }
-}
-
-function extractClientMetadataIds(clientMetadata) {
-  if (!clientMetadata || typeof clientMetadata !== "object" || Array.isArray(clientMetadata)) {
-    return { threadId: "", sessionId: "" }
-  }
-  const turnMeta = parseJsonObjectSafe(clientMetadata["x-codex-turn-metadata"])
-  const rawThread =
-    (typeof clientMetadata.thread_id === "string" && clientMetadata.thread_id.trim()) ||
-    (turnMeta && typeof turnMeta.thread_id === "string" && turnMeta.thread_id.trim()) ||
-    ""
-  const rawSession =
-    (typeof clientMetadata.session_id === "string" && clientMetadata.session_id.trim()) ||
-    (turnMeta && typeof turnMeta.session_id === "string" && turnMeta.session_id.trim()) ||
-    ""
-  return {
-    threadId: rawThread ? stripCallGuardSuffix(rawThread) : "",
-    sessionId: rawSession ? stripCallGuardSuffix(rawSession) : "",
-  }
-}
-
-function buildCallSeedKey(rawCacheKey, clientMetadata, fallbackKey) {
-  const cleanedCache = typeof rawCacheKey === "string" && rawCacheKey.trim()
-    ? stripCallGuardSuffix(rawCacheKey.trim())
-    : ""
-  const metaIds = extractClientMetadataIds(clientMetadata)
-  const primaryKey = cleanedCache || metaIds.threadId || metaIds.sessionId || fallbackKey
-  const extraId =
-    metaIds.threadId && metaIds.threadId !== primaryKey
-      ? metaIds.threadId
-      : metaIds.sessionId && metaIds.sessionId !== primaryKey
-        ? metaIds.sessionId
-        : ""
-  return extraId ? `${primaryKey}|${extraId}` : primaryKey
-}
-
-function rewriteWindowId(rawWindowId, rotatedUuid) {
-  if (typeof rawWindowId === "string") {
-    const colonIdx = rawWindowId.lastIndexOf(":")
-    if (colonIdx > 0 && colonIdx < rawWindowId.length - 1) {
-      return `${rotatedUuid}${rawWindowId.slice(colonIdx)}`
-    }
-  }
-  return `${rotatedUuid}:0`
-}
-
-function rewriteParentMetaFields(target, rotatedUuid, bucketLabel, bucketStartMs) {
-  if (!target || typeof target !== "object") return
-  if (typeof target.agent_thread_id === "string" && target.agent_thread_id.trim()) {
-    target.agent_thread_id = rotatedUuid
-  }
-  const parentKeys = ["parent_session_id", "parent_thread_id", "forked_from_thread_id"]
-  for (let idx = 0; idx < parentKeys.length; idx++) {
-    const key = parentKeys[idx]
-    const raw = target[key]
-    if (typeof raw === "string" && raw.trim()) {
-      const cleaned = stripCallGuardSuffix(raw.trim())
-      target[key] = buildRotatedSessionUuid(`${cleaned}|parent`, bucketLabel, bucketStartMs)
-    }
-  }
-}
-
-function rewriteCallClientMetadata(body, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, ensureMinimal) {
-  const existing = body && body.client_metadata && typeof body.client_metadata === "object" && !Array.isArray(body.client_metadata)
-    ? body.client_metadata
-    : null
-  if (!existing && !ensureMinimal) return undefined
-  const meta = existing ? { ...existing } : {}
-  meta.session_id = rotatedUuid
-  meta.thread_id = rotatedUuid
-  if (typeof meta.conversation_id === "string") meta.conversation_id = rotatedUuid
-  if (typeof meta["x-codex-session-id"] === "string") meta["x-codex-session-id"] = rotatedUuid
-  if (typeof meta["x-client-request-id"] === "string") meta["x-client-request-id"] = rotatedUuid
-  if (typeof meta["x-codex-window-id"] === "string") {
-    meta["x-codex-window-id"] = rewriteWindowId(meta["x-codex-window-id"], rotatedUuid)
-  }
-  if (typeof meta.window_id === "string") {
-    meta.window_id = rewriteWindowId(meta.window_id, rotatedUuid)
-  }
-  if (typeof meta.context_window_id === "string") meta.context_window_id = rotatedCtxWinUuid
-  rewriteParentMetaFields(meta, rotatedUuid, bucketLabel, bucketStartMs)
-
-  const parsedTurnMeta = parseJsonObjectSafe(meta["x-codex-turn-metadata"])
-  const turnMeta = parsedTurnMeta ? { ...parsedTurnMeta } : {}
-  turnMeta.session_id = rotatedUuid
-  turnMeta.thread_id = rotatedUuid
-  if (typeof turnMeta.conversation_id === "string") turnMeta.conversation_id = rotatedUuid
-  if (typeof turnMeta.window_id === "string") {
-    turnMeta.window_id = rewriteWindowId(turnMeta.window_id, rotatedUuid)
-  }
-  if (typeof turnMeta.context_window_id === "string") turnMeta.context_window_id = rotatedCtxWinUuid
-  rewriteParentMetaFields(turnMeta, rotatedUuid, bucketLabel, bucketStartMs)
-  meta["x-codex-turn-metadata"] = JSON.stringify(turnMeta)
-  return meta
-}
-
-const FALLBACK_UUID_EPOCH_MS = 1767225600000
-
-function buildCallGuardBucket(totalTurns, opts, nowMs, seedKey) {
-  const turnBucket = Math.floor(totalTurns / opts.callRotateTurns)
-  const turnsInBucket = totalTurns % opts.callRotateTurns
-  const primarySeed = String(seedKey || "").split("|")[0]
-  const uuidV7Ms = extractUuidV7TimestampMs(primarySeed)
-
-  if (opts.callRotateMinutes <= 0) {
-    const baseMs = uuidV7Ms !== null
-      ? uuidV7Ms
-      : FALLBACK_UUID_EPOCH_MS + (hash32Avalanche(String(seedKey || ""), 0x517cc1b7) % 31536000) * 1000
-    const bucketStartMs = baseMs + turnBucket * 1000
-    return {
-      turnBucket,
-      timeBucket: 0,
-      bucketStartMs,
-      bucketLabel: `cg2-${turnBucket}`,
-    }
-  }
-
-  const windowMs = opts.callRotateMinutes * 60 * 1000
-  const anchorMs = uuidV7Ms !== null
-    ? uuidV7Ms
-    : FALLBACK_UUID_EPOCH_MS + (hash32Avalanche(String(seedKey || ""), 0x517cc1b7) % windowMs)
-  const rawTimeBucket = Math.floor(Math.max(0, nowMs - anchorMs) / windowMs)
-  const timeBucket = turnsInBucket >= 15 ? rawTimeBucket : 0
-  const bucketStartMs = anchorMs + timeBucket * windowMs
-  const bucketLabel = timeBucket > 0 ? `cg2-${turnBucket}-t${timeBucket.toString(36)}` : `cg2-${turnBucket}`
-  return {
-    turnBucket,
-    timeBucket,
-    bucketStartMs,
-    bucketLabel,
-  }
-}
-
-function computeAlignedCallTurnCut(totalTurns, opts) {
-  const stride = opts.callRotateTurns
-  const turnBucket = Math.floor(totalTurns / stride)
-  if (turnBucket <= 0) return 0
-  const bucketEndTurn = (turnBucket + 1) * stride - 1
-  if (bucketEndTurn <= opts.callFoldMaxTurns) return 0
-  const bucketStartTurn = turnBucket * stride
-  const maxKeepForCap = Math.max(15, Math.min(opts.callFoldMaxTurns, 96 - stride))
-  const keepAtBoundary = Math.max(15, Math.min(opts.callFoldKeepTurns, maxKeepForCap))
-  const cut = bucketStartTurn - keepAtBoundary
-  return cut > 0 ? Math.min(Math.max(0, totalTurns - 15), cut) : 0
 }
 
 function matchesProvider(ctx, opts) {
@@ -629,134 +257,6 @@ function extractPartsText(content, maxLen) {
   return maxLen ? cleanInlineText(joined, maxLen) : joined
 }
 
-function stripInjectedUserWrappers(text) {
-  if (typeof text !== "string" || !text) return ""
-  let out = text
-  const wrapperPatterns = [
-    /<environment_context>[\s\S]*?<\/environment_context>/gi,
-    /<system-reminder>[\s\S]*?<\/system-reminder>/gi,
-    /<codex_apps_client_time_context>[\s\S]*?<\/codex_apps_client_time_context>/gi,
-    /<permissions instructions>[\s\S]*?<\/permissions instructions>/gi,
-    /<skills_instructions>[\s\S]*?<\/skills_instructions>/gi,
-    /<collaboration_mode>[\s\S]*?<\/collaboration_mode>/gi,
-    /<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/gi,
-    /<subagent_notification>[\s\S]*?<\/subagent_notification>/gi,
-    /<turn_aborted>[\s\S]*?<\/turn_aborted>/gi,
-    /<turn-guard-(?:checkpoint|session-handoff)[^>]*>[\s\S]*?<\/turn-guard-(?:checkpoint|session-handoff)>/gi,
-  ]
-  for (let idx = 0; idx < wrapperPatterns.length; idx++) {
-    out = out.replace(wrapperPatterns[idx], "")
-  }
-  out = out.replace(/^#\s*AGENTS\.md instructions for [^\n]*\n?/gim, "")
-  return out.trim()
-}
-
-function isGenuineUserMessage(item) {
-  if (!item || typeof item !== "object") return false
-  if (item.role !== "user") return false
-  if (item.type !== undefined && item.type !== "message") return false
-  if (typeof item.content === "string") {
-    return stripInjectedUserWrappers(item.content).length > 0
-  }
-  if (!Array.isArray(item.content)) return false
-  for (let idx = 0; idx < item.content.length; idx++) {
-    const part = item.content[idx]
-    if (!part || typeof part !== "object") continue
-    if (typeof part.text === "string" && !part.thought) {
-      if (stripInjectedUserWrappers(part.text).length > 0) return true
-    }
-  }
-  return false
-}
-
-function countGenuineUserPrompts(items, startIndex) {
-  let count = 0
-  for (let index = startIndex; index < items.length; index++) {
-    const item = items[index]
-    if (!isGenuineUserMessage(item)) continue
-    const content = typeof item.content === "string"
-      ? item.content
-      : item.content.map((part) => part && typeof part.text === "string" ? part.text : "").join("\n")
-    if (/<turn-guard-(?:checkpoint|session-handoff)\b/i.test(content)) continue
-    count++
-  }
-  return count
-}
-
-function countCurrentSession(items, turns, stride) {
-  const replies = turns.length % stride
-  const previousTurns = turns.length - replies
-  const start = previousTurns ? turns[previousTurns - 1].modelEnd + 1 : 0
-  return { replies, userPrompts: countGenuineUserPrompts(items, start) }
-}
-
-function isIndependentSubagentSession(clientMetadata) {
-  if (!clientMetadata || typeof clientMetadata !== "object" || Array.isArray(clientMetadata)) return false
-  const turnMetadata = parseJsonObjectSafe(clientMetadata["x-codex-turn-metadata"])
-  const parentKeys = ["parent_session_id", "parent_thread_id", "forked_from_thread_id"]
-  for (let index = 0; index < parentKeys.length; index++) {
-    const key = parentKeys[index]
-    if (typeof clientMetadata[key] === "string" && clientMetadata[key].trim()) return true
-    if (turnMetadata && typeof turnMetadata[key] === "string" && turnMetadata[key].trim()) return true
-  }
-  return false
-}
-
-function buildPirtenQualificationGuidance(totalTurns, userPrompts, isSubagent) {
-  const guidance = [
-    "Pirten 会话质量提示：单个独立会话需要至少 2 轮真实用户提问/互动，以及至少 15 轮助手回复（含工具调用），并等待回复完整结束。会话以 Pirten 服务端的实际切分为准。",
-  ]
-  if (isSubagent) {
-    guidance.push("这是独立子代理会话，需单独满足上述条件。只完成分配给你的独立模块，避免与其他子代理重复同一任务或同一提示词；需要澄清/验收时向主代理提出具体问题并等待其真实回复。")
-  } else {
-    guidance.push("允许使用子代理。让每个子代理负责完整、独立且不同的模块；不要频繁拆出“问一句/查一行就关闭”的短任务，也不要向多个子代理发送重复任务或相同提示词。")
-  }
-  if (totalTurns < 15) {
-    guidance.push("若当前任务仍有实质工作，请继续完成计划中的步骤；不要为了轮数制造填充内容。")
-  }
-  if (userPrompts < 2) {
-    guidance.push(isSubagent
-      ? "若任务需要进一步澄清或验收，可向主代理提出具体问题并等待真实回复；不得伪造用户消息、重复提问或只为达标而延长会话。"
-      : "若任务确实需要进一步澄清或验收，可向用户提出具体问题并等待真实回复；不得伪造用户消息、重复提问或只为达标而延长会话。")
-  }
-  guidance.push("任务已完成且没有有价值的后续时应正常结束，不要为了判卷凑轮数。Pirten 免费站无需绑卡且不按固定金额扣额度；遇到额度提示或 429，管理员最新回复称通常是短期并发/限流保护，并称已于 14:21 修复一轮 429 额度预占异常。先建议用户查看 Pirten /usage、稍等后重试；若持续每次立即 429，停止连续或并行重试并请用户提供报错截图。不要据此保证所有 429 都已解决或擅自降低 max_output_tokens；具体限流状态和是否影响通过率以 Pirten 服务端为准。")
-  guidance.push("Pirten 当前仅支持 OpenAI Responses 纯文本；不要假装看到了图片，也不要静默丢弃图片来重试。若出现涉及代码/上下文的安全误判，不要重复重试或暴露真实密钥，向用户说明可脱敏后向服务方复核。间歇性 502 可能是上游问题，持续出现时先停止重试；偶发恢复后再继续。")
-  guidance.push("管理员曾公告短会话豁免及后续按实际用量加权规则；具体过渡状态和权重公式以服务端公告/面板为准，不要假定任何短会话必然免计。")
-  return "[Pirten 会话守护提醒]\n" + guidance.join("\n")
-}
-
-function isPirtenQualityAssistActive(opts, ctx, totalTurns, userPrompts) {
-  const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
-    ? ctx.provider.id.trim().toLowerCase()
-    : ""
-  return opts.pirtenQualityAssistEnabled && providerId === "pirten" && (totalTurns < 15 || userPrompts < 2)
-}
-
-function hasPirtenQualityGuidance(items) {
-  for (let index = 0; index < items.length; index++) {
-    const item = items[index]
-    if (!item || typeof item !== "object") continue
-    const content = typeof item.content === "string"
-      ? item.content
-      : Array.isArray(item.content)
-        ? item.content.map((part) => part && typeof part.text === "string" ? part.text : "").join("\n")
-        : ""
-    if (content.includes("[Pirten 会话守护提醒]")) return true
-  }
-  return false
-}
-
-function messageHasImagePart(item) {
-  if (!item || typeof item !== "object" || !Array.isArray(item.content)) return false
-  for (let idx = 0; idx < item.content.length; idx++) {
-    const part = item.content[idx]
-    if (part && typeof part === "object" && (part.type === "input_image" || part.type === "image" || part.type === "image_url")) {
-      return true
-    }
-  }
-  return false
-}
-
 function cleanRetainedInstructionText(text) {
   if (typeof text !== "string") return ""
   return text
@@ -821,22 +321,6 @@ function selectRetainedInstructions(items, startIdx, endIdx) {
       .sort((left, right) => left.index - right.index)
       .map(({ index, item }) => [index, item])
   )
-}
-
-function selectProtectedFoldedUsers(items, startIdx, endIdx, maxCount) {
-  const allGenuine = []
-  const compactGenuine = []
-  for (let idx = startIdx; idx < endIdx; idx++) {
-    const item = items[idx]
-    if (!isGenuineUserMessage(item)) continue
-    allGenuine.push(idx)
-    if (!messageHasImagePart(item) && estimateCallContextTokens(item, "") <= 4000) {
-      compactGenuine.push(idx)
-    }
-  }
-  if (compactGenuine.length >= maxCount) return compactGenuine.slice(-maxCount)
-  if (compactGenuine.length > 0) return compactGenuine
-  return allGenuine.slice(-maxCount)
 }
 
 function extractPatchPaths(patchText, touchedMap) {
@@ -1158,107 +642,6 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   return nextBody
 }
 
-// Codex can replace all visible turns with a compaction item. Scope the
-// rotation to that checkpoint so bucket zero cannot reuse the old session.
-function scopeCallSeedToCompaction(seed, input) {
-  for (let i = input.length - 1; i >= 0; i--) {
-    const item = input[i]
-    if (!item || item.type !== "compaction") continue
-    // Responses clients can omit item IDs when resending the same input.
-    const key = typeof item.encrypted_content === "string" && item.encrypted_content || item.id
-    if (typeof key === "string" && key) {
-      return seed + "|compaction:" + hash32Avalanche(key, 0).toString(36) + "-" + hash32Avalanche(key, 1).toString(36)
-    }
-  }
-  return seed
-}
-
-function guardCallResponsesBody(body, opts, ctx) {
-  const input = Array.isArray(body.input) ? body.input : []
-  const { firstModelIdx, turns } = segmentResponsesInput(input)
-  const totalTurns = turns.length
-  const { replies, userPrompts } = countCurrentSession(input, turns, opts.callRotateTurns)
-  const isSubagent = isIndependentSubagentSession(body.client_metadata)
-  let protectedItems = new Set()
-  const retainedInstructions = firstModelIdx >= 0
-    ? selectRetainedInstructions(input, firstModelIdx, input.length)
-    : new Map()
-  let cutTurns = 0
-  if (opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2) {
-    const baseProtected = new Set()
-    let latestUser = -1
-    for (let index = firstModelIdx; index < input.length; index++) {
-      const role = input[index] && input[index].role
-      if (role === "user") latestUser = index
-    }
-    for (const index of retainedInstructions.keys()) baseProtected.add(index)
-    if (latestUser >= 0) baseProtected.add(latestUser)
-    const turnCut = computeAlignedCallTurnCut(totalTurns, opts)
-    cutTurns = callTokenBudgetCut(body, turns, baseProtected, turnCut, opts)
-    if (cutTurns > 0) {
-      const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
-      protectedItems = new Set(retainedInstructions.keys())
-      let lastFoldedUser = -1
-      for (let index = firstModelIdx; index < rawCutIdx; index++) {
-        const role = input[index] && input[index].role
-        if (role === "user") lastFoldedUser = index
-      }
-      const keptUsers = selectProtectedFoldedUsers(input, firstModelIdx, rawCutIdx, 2)
-      for (let idx = 0; idx < keptUsers.length; idx++) {
-        protectedItems.add(keptUsers[idx])
-      }
-      if (
-        latestUser >= firstModelIdx &&
-        latestUser < rawCutIdx &&
-        !protectedItems.has(latestUser) &&
-        isGenuineUserMessage(input[latestUser]) &&
-        !messageHasImagePart(input[latestUser]) &&
-        estimateCallContextTokens(input[latestUser], "") <= 16000
-      ) {
-        protectedItems.add(latestUser)
-      }
-      if (keptUsers.length === 0 && lastFoldedUser >= 0 && latestUser < rawCutIdx) {
-        protectedItems.add(lastFoldedUser)
-      }
-      cutTurns = callTokenBudgetCut(body, turns, protectedItems, cutTurns, opts)
-    }
-  }
-
-  const fallbackKey = deriveResponsesCacheBase(body, firstModelIdx)
-  const baseSeed = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, fallbackKey)
-  const seedKey = scopeCallSeedToCompaction(baseSeed, input)
-  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
-  const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
-  const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
-
-  let nextBody
-  if (cutTurns > 0) {
-    nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, `call-${cutTurns}`, opts, retainedInstructions)
-    nextBody.prompt_cache_key = rotatedUuid
-  } else {
-    nextBody = { ...body, prompt_cache_key: rotatedUuid }
-  }
-  nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, true)
-  const hasExistingPirtenInstructions = typeof nextBody.instructions === "string" && nextBody.instructions.includes("[Pirten 会话守护提醒]")
-  if (isPirtenQualityAssistActive(opts, ctx, replies, userPrompts) && !hasExistingPirtenInstructions) {
-    const pirtenGuidance = buildPirtenQualificationGuidance(replies, userPrompts, isSubagent)
-    nextBody.instructions = [nextBody.instructions, pirtenGuidance].filter(value => typeof value === "string" && value.trim()).join("\n\n")
-  }
-
-  if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-    const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
-    const mdl = body.model || (ctx && ctx.model) || ""
-    const sidShort = `${rotatedUuid.slice(0, 8)}..${rotatedUuid.slice(-6)}`
-    if (cutTurns > 0) {
-      const keptTurns = totalTurns - cutTurns
-      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort }, folded 1..${ cutTurns })`)
-    } else {
-      console.log(`[xingchi-turn-guard] call-guard: ${ prov } (${ mdl }) ${ totalTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort })`)
-    }
-  }
-  return nextBody
-}
-
 function segmentChatMessages(msgs) {
   let firstModelIdx = -1
   const turns = []
@@ -1285,7 +668,7 @@ function segmentChatMessages(msgs) {
   return { firstModelIdx, turns }
 }
 
-function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts, preserveUsers) {
+function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts) {
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
   const foldedCallIds = new Set()
   for (let index = firstModelIdx; index < rawCutIdx; index++) {
@@ -1298,39 +681,8 @@ function buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, 
     }
   }
 
-  let foldedMsgs
+  const foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
   const keptTail = []
-  if (preserveUsers) {
-    const retainedInstructions = selectRetainedInstructions(msgs, firstModelIdx, rawCutIdx)
-    const protectedIdx = new Set(retainedInstructions.keys())
-    let latestUser = -1
-    for (let index = firstModelIdx; index < msgs.length; index++) {
-      if (msgs[index] && msgs[index].role === "user") latestUser = index
-    }
-    const keptUsers = selectProtectedFoldedUsers(msgs, firstModelIdx, rawCutIdx, 2)
-    for (let idx = 0; idx < keptUsers.length; idx++) protectedIdx.add(keptUsers[idx])
-    if (
-      latestUser >= firstModelIdx &&
-      latestUser < rawCutIdx &&
-      !protectedIdx.has(latestUser) &&
-      isGenuineUserMessage(msgs[latestUser]) &&
-      !messageHasImagePart(msgs[latestUser]) &&
-      estimateCallContextTokens(msgs[latestUser], "") <= 16000
-    ) {
-      protectedIdx.add(latestUser)
-    }
-    foldedMsgs = []
-    for (let index = firstModelIdx; index < rawCutIdx; index++) {
-      const message = msgs[index]
-      if (protectedIdx.has(index)) {
-        keptTail.push(retainedInstructions.get(index) || message)
-      } else {
-        foldedMsgs.push(message)
-      }
-    }
-  } else {
-    foldedMsgs = msgs.slice(firstModelIdx, rawCutIdx)
-  }
   for (let index = rawCutIdx; index < msgs.length; index++) {
     const message = msgs[index]
     if (message && message.role === "tool" && typeof message.tool_call_id === "string" && foldedCallIds.has(message.tool_call_id)) {
@@ -1393,63 +745,10 @@ function compactChatBody(body, opts, ctx) {
   const epoch = Math.ceil((totalTurns - opts.maxTurns) / stride)
   const cutTurns = Math.max(1, Math.min(totalTurns - 1, epoch * stride))
   const keptTurns = totalTurns - cutTurns
-  const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts, false)
+  const nextBody = buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, epoch, opts)
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
     console.log(`[xingchi-turn-guard] chat ${ opts.mode }: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (epoch ${ epoch })`)
-  }
-  return nextBody
-}
-
-function guardCallChatBody(body, opts, ctx) {
-  const msgs = Array.isArray(body.messages) ? body.messages : []
-  const { firstModelIdx, turns } = segmentChatMessages(msgs)
-  const totalTurns = turns.length
-  const isSubagent = isIndependentSubagentSession(body.client_metadata)
-  const cutTurns = opts.callFoldEnabled && firstModelIdx >= 0 && totalTurns >= 2
-    ? computeAlignedCallTurnCut(totalTurns, opts)
-    : 0
-  const hasCacheKey = typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim().length > 0
-  const hasClientMetadata = Boolean(
-    body.client_metadata && typeof body.client_metadata === "object" && !Array.isArray(body.client_metadata)
-  )
-  const stride = hasCacheKey || hasClientMetadata ? opts.callRotateTurns : Infinity
-  const { replies, userPrompts } = countCurrentSession(msgs, turns, stride)
-  const usePirtenQualityAssist = isPirtenQualityAssistActive(opts, ctx, replies, userPrompts)
-  if (cutTurns === 0 && !hasCacheKey && !hasClientMetadata && !usePirtenQualityAssist) return undefined
-
-  const seedKey = buildCallSeedKey(body.prompt_cache_key, body.client_metadata, String(body.model || "chat"))
-  const { bucketLabel, bucketStartMs } = buildCallGuardBucket(totalTurns, opts, Date.now(), seedKey)
-  const rotatedUuid = buildRotatedSessionUuid(seedKey, bucketLabel, bucketStartMs)
-  const rotatedCtxWinUuid = buildRotatedSessionUuid(`${seedKey}|ctx`, bucketLabel, bucketStartMs)
-
-  const nextBody = cutTurns > 0
-    ? buildFoldedChatBody(body, msgs, firstModelIdx, turns, cutTurns, `call-${cutTurns}`, opts, true)
-    : { ...body }
-  if (hasCacheKey) {
-    nextBody.prompt_cache_key = rotatedUuid
-  }
-  if (hasClientMetadata) {
-    nextBody.client_metadata = rewriteCallClientMetadata(nextBody, rotatedUuid, rotatedCtxWinUuid, bucketLabel, bucketStartMs, false)
-  }
-  if (usePirtenQualityAssist && !hasPirtenQualityGuidance(nextBody.messages)) {
-    const firstUserIndex = nextBody.messages.findIndex(message => message && message.role === "user")
-    const insertAt = firstUserIndex >= 0 ? firstUserIndex : 0
-    nextBody.messages = nextBody.messages.slice()
-    nextBody.messages.splice(insertAt, 0, {
-      role: "system",
-      content: buildPirtenQualificationGuidance(replies, userPrompts, isSubagent),
-    })
-  }
-  if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-    const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
-    const sidShort = `${rotatedUuid.slice(0, 8)}..${rotatedUuid.slice(-6)}`
-    if (cutTurns > 0) {
-      const keptTurns = totalTurns - cutTurns
-      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } -> ${ keptTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort }, folded 1..${ cutTurns })`)
-    } else {
-      console.log(`[xingchi-turn-guard] chat call-guard: ${ prov } ${ totalTurns } turns (bucket ${ bucketLabel }, sid ${ sidShort })`)
-    }
   }
   return nextBody
 }
@@ -1567,6 +866,18 @@ const AUTH_ASSIGNMENT = new RegExp(
   String.raw`(?:(?:Bearer|Basic|Token)[ \t]+)?(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\x60[^\x60\r\n]*\x60|[^\s,;"'\x60]*)`,
   "gi"
 )
+const MAGPIE_NATIVE_MARKER = /\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/g
+const MAGPIE_NATIVE_MARKER_ONLY = /^\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}$/
+const PIRTEN_COPIED_REF = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
+const JSON_NUMBER_TAG = "\u0000tg-num:"
+const JSON_TOKEN_RE = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g
+const JSON_TAGGED_NUMBER_RE = /"\\u0000tg-num:([-+.\deE]+)"/g
+
+function extractNativeMarkers(text) {
+  if (typeof text !== "string" || !text.includes("{{")) return ""
+  const matches = text.match(MAGPIE_NATIVE_MARKER)
+  return matches && matches.length > 0 ? matches.join(" ") : ""
+}
 
 function redactPirtenBody(body, logEnabled) {
   const counts = Object.create(null)
@@ -1574,53 +885,93 @@ function redactPirtenBody(body, logEnabled) {
     counts[kind] = (counts[kind] || 0) + 1
     return "[REDACTED_" + kind + "]"
   }
+  function maskOrPreserve(raw, kind) {
+    const markers = extractNativeMarkers(raw)
+    if (markers) {
+      counts[kind] = (counts[kind] || 0) + 1
+      return markers
+    }
+    return mark(kind)
+  }
   function clean(text) {
-    return text
-      .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, () => mark("PRIVATE_KEY"))
-      .replace(/(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis[s]?|amqp[s]?):\/\/[^\s:/@]*:)[^\s/@]+@/gi, (_, prefix) => prefix + mark("PASSWORD") + "@")
-      .replace(AUTH_HEADER_LITERAL, literal => literal[0] + mark("HEADER") + literal[0])
-      .replace(AUTH_ASSIGNMENT, () => mark("HEADER"))
-      .replace(/\b(?:Bearer|Basic)[ \t]+(?:[a-z0-9._~+\/=\-]{6,}|\[REDACTED_[A-Z_]+\]|<[^>\r\n]+>|\*+)/gi, () => mark("TOKEN"))
+    let out = text
+    if (out.includes("pirten_ref:")) {
+      out = out.replace(PIRTEN_COPIED_REF, () => mark("PIRTEN_REF"))
+    }
+    return out
+      .replace(/-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|$)/g, match => maskOrPreserve(match, "PRIVATE_KEY"))
+      .replace(/(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis[s]?|amqp[s]?):\/\/[^\s:/@]*:)([^\s/@]+)@/gi, (match, prefix, secret) => {
+        if (MAGPIE_NATIVE_MARKER_ONLY.test(secret)) return match
+        return prefix + maskOrPreserve(secret, "PASSWORD") + "@"
+      })
+      .replace(AUTH_HEADER_LITERAL, literal => literal[0] + maskOrPreserve(literal, "HEADER") + literal[0])
+      .replace(AUTH_ASSIGNMENT, match => maskOrPreserve(match, "HEADER"))
+      .replace(/\b(?:Bearer|Basic)[ \t]+(?:\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[a-z0-9._~+\/=\-]{6,}|\[REDACTED_[A-Z_]+\]|<[^>\r\n]+>|\*+)/gi, match => maskOrPreserve(match, "TOKEN"))
       .replace(/\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{12,}|eyJ[\w-]{6,}\.[\w-]+\.[\w-]+)/g, value => mark(value.startsWith("sk-") ? "API_KEY" : "TOKEN"))
-      .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
+      .replace(/(\b(?:[\w-]+[_-])?(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|secret(?:[_-]?access[_-]?key)?|password|passwd|pwd)["']?[ \t]*[:=][ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|(\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}|[^\s,;"'&}\]]+))/gi, (match, prefix, double, single, plain) => {
         const value = double ?? single ?? plain
-        if (!value || /^(?:\[REDACTED_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value)) return match
+        if (!value || /^(?:\[REDACTED_|\$|process\.env\.|os\.environ|<|\*+$)/.test(value) || MAGPIE_NATIVE_MARKER_ONLY.test(value)) return match
         const quote = double !== undefined ? '"' : single !== undefined ? "'" : ""
         const kind = /pass|pwd/i.test(prefix) ? "PASSWORD" : /api[_-]?key/i.test(prefix) ? "API_KEY" : "TOKEN"
-        return prefix + quote + mark(kind) + quote
+        return prefix + quote + maskOrPreserve(value, kind) + quote
       })
   }
   function visit(value, field) {
     if (typeof value === "string") {
+      if (value.startsWith(JSON_NUMBER_TAG)) return value
       if (/^(?:arguments|output|content|text|input|instructions|system)$/.test(field) && /^\s*[\[{]/.test(value)) {
         try {
-          const parsed = JSON.parse(value)
+          JSON.parse(value)
+          const tagged = value.replace(JSON_TOKEN_RE, token => token[0] === '"' ? token : JSON.stringify(JSON_NUMBER_TAG + token))
+          const parsed = JSON.parse(tagged)
           const sanitized = visit(parsed, "")
-          return sanitized === parsed ? value : JSON.stringify(sanitized)
+          return sanitized === parsed ? value : JSON.stringify(sanitized).replace(JSON_TAGGED_NUMBER_RE, "$1")
         } catch {}
       }
       if (value && /(?:^|[_-])(?:api[_-]?key|(?:access[_-]?|refresh[_-]?|auth[_-]?)?token|password|passwd|pwd|secret(?:[_-]?access[_-]?key)?|private[_-]?key)$/i.test(field)) {
-        return mark(/pass|pwd/i.test(field) ? "PASSWORD" : /private/i.test(field) ? "PRIVATE_KEY" : /api/i.test(field) ? "API_KEY" : "TOKEN")
+        const trimmed = value.trim()
+        if (MAGPIE_NATIVE_MARKER_ONLY.test(trimmed) || /^\[REDACTED_[A-Z_]+\]$/.test(trimmed)) return value
+        return maskOrPreserve(value, /pass|pwd/i.test(field) ? "PASSWORD" : /private/i.test(field) ? "PRIVATE_KEY" : /api/i.test(field) ? "API_KEY" : "TOKEN")
       }
       return clean(value)
     }
     if (!value || typeof value !== "object" || value.type === "compaction") return value
     if (Array.isArray(value) && /^(?:headers|requestHeaders|request_headers)$/i.test(field)) {
-      const retained = value.filter(entry => {
+      const retained = []
+      let headerChanged = false
+      for (const entry of value) {
         const name = Array.isArray(entry) ? entry[0] : entry && (entry.name || entry.key)
-        if (typeof name !== "string" || !AUTH_FIELD.test(name.trim())) return true
+        if (typeof name !== "string" || !AUTH_FIELD.test(name.trim())) {
+          retained.push(entry)
+          continue
+        }
+        headerChanged = true
+        const rawVal = Array.isArray(entry) ? entry[1] : entry && entry.value
+        const markers = extractNativeMarkers(typeof rawVal === "string" ? rawVal : "")
         mark("HEADER")
-        return false
-      })
-      if (retained.length !== value.length) value = retained
+        if (markers) {
+          retained.push(Array.isArray(entry) ? ["[REDACTED_HEADER]", markers] : { ...entry, ...(entry.name !== undefined ? { name: "[REDACTED_HEADER]" } : { key: "[REDACTED_HEADER]" }), value: markers })
+        }
+      }
+      if (headerChanged) value = retained
     }
     let next = value
     for (const key of Object.keys(value)) {
       if (/^(?:encrypted_content|id|call_id|type|role|image_url|file_data|file_id|audio|signature)$/.test(key)) continue
       if (AUTH_FIELD.test(key.trim())) {
         if (next === value) next = { ...value }
+        const rawVal = value[key]
+        const markers = extractNativeMarkers(typeof rawVal === "string" ? rawVal : rawVal && typeof rawVal === "object" ? JSON.stringify(rawVal) : "")
         delete next[key]
         mark("HEADER")
+        if (markers) {
+          let placeholderKey = "[REDACTED_HEADER]"
+          let suffix = 1
+          while (Object.prototype.hasOwnProperty.call(next, placeholderKey)) {
+            placeholderKey = `[REDACTED_HEADER_${++suffix}]`
+          }
+          next[placeholderKey] = markers
+        }
         continue
       }
       const updated = visit(value[key], key)
@@ -1650,47 +1001,42 @@ export function onProvider(body, ctx) {
   if (!matchesProvider(ctx, opts)) return undefined
 
   const protocol = ctx && ctx.protocol ? ctx.protocol : ""
-  const policy = resolvePolicy(ctx, opts)
-  if (policy === "token" && !opts.openMindsEnabled) return undefined
-  if (policy === "call" && !opts.callGuardEnabled) return undefined
-  if (policy === "turn" && !opts.turnGuardEnabled) return undefined
-
   const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
     ? ctx.provider.id.trim().toLowerCase()
     : ""
-  if (
-    providerId === "pirten" &&
-    (protocol === "responses" || Array.isArray(body.input)) &&
-    hasResponsesCompaction(body.input)
-  ) {
-    if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
-      console.log("[xingchi-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
+
+  if (providerId === "pirten") {
+    if (!opts.pirtenGuardEnabled) return undefined
+    if (
+      (protocol === "responses" || Array.isArray(body.input)) &&
+      hasResponsesCompaction(body.input)
+    ) {
+      if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
+        console.log("[xingchi-turn-guard] pirten Responses compaction passed through unchanged to preserve vault references")
+      }
+      return undefined
     }
-    return undefined
+    const sanitized = opts.pirtenRedactionEnabled
+      ? redactPirtenBody(body, opts.logCompactions)
+      : body
+    if (
+      opts.pirtenOutputLimitEnabled &&
+      (protocol === "responses" || (!protocol && Array.isArray(body.input))) &&
+      sanitized.max_output_tokens !== 65535
+    ) {
+      return { ...sanitized, max_output_tokens: 65535 }
+    }
+    return sanitized !== body ? sanitized : undefined
   }
 
-  const sanitized = providerId === "pirten" && opts.pirtenRedactionEnabled
-    ? redactPirtenBody(body, opts.logCompactions)
-    : body
-  return applyPolicy(sanitized, ctx, opts, protocol, policy, providerId) ?? (sanitized !== body ? sanitized : undefined)
+  const policy = resolvePolicy(ctx, opts)
+  if (policy === "token" && !opts.openMindsEnabled) return undefined
+  if (policy === "turn" && !opts.turnGuardEnabled) return undefined
+
+  return applyPolicy(body, ctx, opts, protocol, policy)
 }
 
-function applyPolicy(body, ctx, opts, protocol, policy, providerId) {
-  if (policy === "call") {
-    opts.mode = "checkpoint"
-    if (protocol === "responses" || Array.isArray(body.input)) {
-      const result = guardCallResponsesBody(body, opts, ctx)
-      if (providerId === "pirten" && opts.pirtenOutputLimitEnabled && (!protocol || protocol === "responses")) {
-        result.max_output_tokens = 65535
-      }
-      return result
-    }
-    if (protocol === "chat" || Array.isArray(body.messages)) {
-      return guardCallChatBody(body, opts, ctx)
-    }
-    return undefined
-  }
-
+function applyPolicy(body, ctx, opts, protocol, policy) {
   const useTokens = policy === "token"
   if (protocol === "responses" || Array.isArray(body.input)) {
     if (useTokens) opts.mode = "checkpoint"

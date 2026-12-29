@@ -282,7 +282,7 @@
         <div class="badges">
           <span class="badge">Magpie 原生网关插件</span>
           <span class="badge badge-ok">零侵入 · 不断任务</span>
-          <span class="badge">v1.3.11 · MIT License</span>
+          <span class="badge">v1.3.12 · MIT License</span>
         </div>
         <h1>百轮守护（<code>xingchi-turn-guard</code>）使用与分发说明</h1>
         <p class="lead">
@@ -391,7 +391,7 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
           <li>在任一策略下点选供应商。在其他策略下点击同一供应商会自动移组，再点已选标签可取消选择。暂停策略会保留选择。</li>
           <li><strong>按 token 压缩</strong> 适合 OpenMinds 等限制上下文大小的供应商，仅处理 Responses 请求，其他协议原样通过。</li>
           <li><strong>按轮数压缩</strong> 适合星驰等限制模型回复轮数的供应商。可以调整触发轮数、处理模式和保留轮数。</li>
-          <li><strong>按调用轮换</strong> 适合 Pirten 等同时考核单会话最少轮数（≥15 轮）与累计调用上限（≤100 次）的供应商。默认每满 75 轮确定性生成全新 RFC 9562 UUIDv7（默认关闭时钟切分，避免未满 15 轮被切碎），同步替换 <code>prompt_cache_key</code> 与 <code>client_metadata</code> 并配合 <code>${threadId}</code> 请求头模板覆盖全部透传 HTTP 会话头；长会话在轮换边界折叠为 20..94 轮（超 24 万 token 兜底不少于 15 轮）且折叠不再切换会话 ID，并保留真实用户提问。</li>
+          <li><strong>Pirten 合规保护</strong>：仅针对 <code>pirten</code>。自 <code>v1.3.12</code> 起已彻底移除旧版按调用轮换、历史折叠、提醒注入与 <code>sync-headers</code>；对 <code>pirten</code> 仅保留 <code>compaction</code> 原样透传、敏感凭据与误复制 <code>pirten_ref:</code> 脱敏（保留 Magpie 原生占位符与长整型数字）以及可选的 65,535 最大输出设置，长任务配合官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）78~80 轮交接。星驰、OpenMinds 及其他供应商不受影响。</li>
           <li><strong>原生插件开关：</strong>打开 Magpie <strong>设置 › 插件 › 已安装</strong>，找到 <code>xingchi-turn-guard</code>，可直接拨动开关随时启用/停用，或点击移除按钮卸载。</li>
         </ul>
       </section>
@@ -415,9 +415,8 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
 # 切换回默认的「锚点摘要压缩续跑」模式（85 轮触发，保留最近 30 轮）
 ./ctl.sh mode checkpoint 85 30
 
-# 为 Pirten 等「按调用轮换」供应商写入 / 清理 8 个 HTTP 会话轮换请求头模板（热加载生效）
-./ctl.sh sync-headers pirten
-./ctl.sh clear-headers pirten</code></pre>
+# 清理旧版残留的会话轮换请求头（仅从旧版升级时按需执行一次）
+./ctl.sh clear-headers</code></pre>
         </div>
       </section>
 
@@ -463,35 +462,19 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
               <td>匹配生效范围后，这些 ID 按 token 压缩。</td>
             </tr>
             <tr>
-              <td><code>callGuardEnabled</code></td>
+              <td><code>pirtenGuardEnabled</code></td>
               <td><code>true</code></td>
-              <td>单独暂停或启用「按调用轮换」策略组，保留已选择的供应商。</td>
+              <td>单独暂停或启用 Pirten 合规保护（兼容读取旧配置中的 <code>callGuardEnabled</code>），保留已选择的供应商。</td>
             </tr>
             <tr>
-              <td><code>callProviders</code></td>
-              <td><code>["pirten"]</code></td>
-              <td>匹配生效范围且不在 <code>tokenProviders</code> 时，这些 ID 使用「按调用轮换」策略，其余按轮数压缩。</td>
-            </tr>
-            <tr>
-              <td><code>callRotateMinutes</code></td>
-              <td><code>0</code></td>
-              <td>定时兜底轮换周期（<code>0</code> 表示关闭，推荐；可设为 15–360 分钟，开启后在当前段未满 15 轮前暂缓切换）。</td>
-            </tr>
-            <tr>
-              <td><code>callRotateTurns</code></td>
-              <td><code>75</code></td>
-              <td>按调用轮换的轮数步长（15–85 轮，默认 75 轮）；依据供应商的单会话轮数和累计调用限制调整。插件不能保证会话满足有效用户提问或完整结束等判卷要求。</td>
-            </tr>
-            <tr>
-              <td><code>pirtenQualityAssistEnabled</code></td>
+              <td><code>pirtenRedactionEnabled</code></td>
               <td><code>true</code></td>
-              <td>仅对供应商 ID 为 <code>pirten</code> 的请求，在上下文未达到条件时加入临时轻提醒；说明子代理允许使用但每个独立会话分别考核、并行任务不得重复。轮数和用户消息数只是根据当前请求上下文估算，最终以服务端记录为准；不会伪造互动、填充轮数或改变服务端判卷。</td>
+              <td>仅对 <code>pirten</code> 生效：清理请求副本中的凭据、认证头与误复制 <code>pirten_ref:</code>，保留 Magpie 原生占位符与长整型数字；含 <code>compaction</code> 项的请求原样透传。</td>
             </tr>
             <tr>
-              <td><code>callFoldEnabled</code></td>
+              <td><code>pirtenOutputLimitEnabled</code></td>
               <td><code>true</code></td>
-              <td><code>true</code></td>
-              <td>按调用轮换策略下的长会话安全折叠开关：在轮换边界保留 <code>20..94</code> 轮（<code>callFoldKeepTurns: 20</code>）并保留真实用户提问；超 <code>24</code> 万 token（<code>callFoldTokenBudget: 240000</code>）紧急兜底时至少保留 <code>15</code> 轮，且折叠不再切换会话 ID。</td>
+              <td>仅对 <code>pirten</code> 的普通 Responses 请求生效：将 <code>max_output_tokens</code> 设为 <code>65535</code>，关闭后保留客户端原值；含 <code>compaction</code> 项的请求与 <code>/compact</code> 原样透传。</td>
             </tr>
             <tr>
               <td><code>openMindsTokenBudget</code></td>
@@ -554,10 +537,10 @@ magpie plugin add ./xingchi-turn-guard</code></pre>
         </p>
         <div class="code-wrap">
           <button class="copy-btn" data-copy="./ctl.sh pack">复制</button>
-          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.8.zip
+          <pre><code># 在插件目录下执行，默认在上级目录生成 xingchi-turn-guard-v1.3.12.zip
 ./ctl.sh pack</code></pre>
         </div>
-        <p>解压 <code>xingchi-turn-guard-v1.3.8.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
+        <p>解压 <code>xingchi-turn-guard-v1.3.12.zip</code> 后，在解压出的文件夹所在目录执行 <code>magpie plugin add ./xingchi-turn-guard</code>。双击包内的 <code>manual.html</code> 即可离线阅读。以后更新时，请下载新包并替换原目录中的插件文件。</p>
 
         <h3>二、能否上传到 GitHub 仓库？</h3>
         <div class="callout callout-ok">
@@ -594,21 +577,21 @@ git push -u origin main</code></pre>
         <h3>Q3：插件会修改或删除 Codex 客户端里看到的历史聊天记录吗？</h3>
         <p>不会。插件仅在请求发往上游供应商前压缩内存副本中的早期上下文，保留 Codex 本地聊天记录、代码变更记录与会话文件。</p>
 
-        <h3>Q4：Pirten 已经勾选了「按调用轮换」，为什么旧会话有时还会报 100 次上限？</h3>
-        <p>Codex Desktop / CLI 会在 HTTP 请求头中透传原始会话 ID（如 <code>Session-Id</code>、<code>Thread-Id</code>、<code>X-Codex-Turn-Metadata</code> 等）。首次配置需执行一次 <code>./ctl.sh sync-headers pirten</code>（或在「百轮守护」面板的「按调用轮换」卡片内一键复制 <code>magpie provider set</code> 命令运行），让 Magpie 用轮换后的 <code>${threadId}</code> 覆写全部透传头。该设置支持热加载，无需重启 Magpie，旧会话直接重试即可恢复。</p>
+        <h3>Q4：升级到 v1.3.12 后，Pirten 还需要同步 HTTP 会话轮换请求头吗？</h3>
+        <p>不需要。Pirten 管理员不建议篡改会话标识或自动折叠历史，<code>v1.3.12</code> 已彻底移除会话轮换与 <code>sync-headers</code>。若此前在旧版本执行过 <code>./ctl.sh sync-headers</code>，执行一次 <code>./ctl.sh clear-headers</code> 清理旧模板头即可；接近 78~80 轮或 180K~200K tokens 时，请按官方 <code>HANDOFF.md</code>（<code>https://free.pirten.com/handoff</code>）开新会话继续。</p>
 
         <h3>Q5：本地更新了插件代码，为什么 Magpie 桌面端「百轮守护」界面没看到变化？</h3>
-        <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.8</code> 徽章与最新界面。</p>
+        <p>Magpie 后端会立即热加载磁盘上的中间件逻辑，但桌面端对已打开过的插件页会缓存 <code>&lt;iframe&gt;</code>（离开页面 10 分钟后才会卸载）。只需在 <strong>扩展 › 插件</strong> 将「百轮守护」先关再开（约 2 秒且不断网关），即可立刻刷新看到标题旁的 <code>v1.3.12</code> 徽章与最新界面。</p>
 
         <h3>Q6：Pirten 开发者计划的「助手回复轮数不足 / 用户交互轮数不足 / 回复未完整结束」如何避免？</h3>
-        <p>每个独立会话需有至少 2 次真实用户互动、15 轮助手回复，并等待回复完整结束。插件按当前轮换段估算轮数。若显示 11 轮，请在同一会话继续完成尚待处理的实际工作。</p>
-        <p>若显示「接口代码里有认证头」，请在「按调用轮换」中检查 Pirten 敏感信息自动脱敏开关。v1.3.11 会在发出的上下文副本中移除常见认证头，包括空值和占位凭据。已结算记录由 Pirten 管理。</p>
-        <p><code>v1.3.8</code> 修复 Issue #6 中 Pirten 的 <code>invalid_vault_reference</code>：Pirten Responses 输入含 <code>type: "compaction"</code> 时，在任何轮数统计、历史折叠、会话 UUID、<code>client_metadata</code> 或 <code>prompt_cache_key</code> 改写之前原样透传。此类请求暂不执行本插件的压缩或轮换处理；不带 compaction 项的请求仍正常守护。其他供应商仍使用 <code>v1.3.7</code> 的压缩后会话区分修复。</p>
+        <p>每个独立会话需有至少 2 次真实用户互动、15 轮助手回复，并等待回复完整结束。自 <code>v1.3.12</code> 起，插件已移除所有历史折叠、会话 ID 轮换与提醒注入逻辑，请按官方 <code>HANDOFF.md</code> 守则在同一会话完成端到端开发与验证，长任务在 78~80 轮提前交接。</p>
+        <p>若显示「接口代码里有认证头」或疑似凭据/误复制引用，请在「Pirten 合规保护」中检查敏感信息脱敏开关（默认开启），插件会在发出的上下文副本中清理常见凭据、认证头（含空值与占位凭据）和误复制 <code>pirten_ref:</code>，并保留 Magpie 原生占位符与长整型数字。</p>
+        <p>携带 <code>type: "compaction"</code> 的 Pirten Responses 请求及 <code>/compact</code> 会始终原样透传，避免破坏服务端 vault 引用（Issue #6）。</p>
 
         <h3>Q7：Pirten 的 429 为什么还可能被计入未通过？</h3>
         <p>按管理员最新回复，免费站无需绑卡且不按固定金额扣额度；额度提示或 <code>429</code> 通常是短期并发/限流保护，管理员称 14:21 已修过一轮 429 额度预占异常。先查看 <code>/usage</code>，稍等后重试；若持续每次立即 429，停止连续重试并贴报错截图供 Pirten 排查。插件无法读取 <code>/usage</code>、确认服务端限流状态或保证 429 是否计入通过率。</p>
         <h3>Q8：Pirten 提示 max_output_tokens 怎么办？</h3>
-        <p>在「按调用轮换」中检查 Pirten 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求仍透传。实际输出受上游限制，长任务可分段继续。</p>
+        <p>在「Pirten 合规保护」中检查 Responses 最大输出开关。默认开启，普通 Responses 请求会覆盖客户端上限为 65,535 tokens，关闭则保留客户端原值。含 compaction 标记的请求与 <code>/compact</code> 仍原样透传。实际输出受上游限制，长任务可分段继续。</p>
       </section>
 
       <footer>
