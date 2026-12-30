@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const LIMIT_TOKENS = 250_000;
-const DEFAULTS = Object.freeze({ warn: 150_000, force: 190_000, repeat: 15_000 });
+const DEFAULTS = Object.freeze({ warn: 185_000, force: 220_000, repeat: 15_000 });
 const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 
 function positiveInt(raw, fallback) {
@@ -93,7 +93,7 @@ function writeState(file, state) {
 
 export function warnMessage(tokens) {
   return `【上下文预算预警】本会话模型输入已 ${tokens} tokens（Pirten 硬上限 ${LIMIT_TOKENS}，只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)}）。`
-    + "请马上收束：不要再读大文件或开新工作；按 AGENTS.md 写好 HANDOFF.md 五节（§4 第一条指令前单独一行「下一场开场白：…」），"
+    + "请开始收尾：完成当前这一步后不要再开新工作或读大文件；按 AGENTS.md 写好 HANDOFF.md 五节（§4 第一条指令前单独一行「下一场开场白：…」），"
     + "收尾消息也附上这一行并提示新开会话阅读 HANDOFF.md 继续执行，写完即停。";
 }
 

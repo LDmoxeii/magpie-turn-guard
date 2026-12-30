@@ -39,12 +39,13 @@ test("lastInputTokens reads the latest token_count and falls back to token_usage
 });
 
 test("thresholds can be overridden and stay ordered", () => {
-  assert.deepEqual(thresholds({}), { warn: 150000, force: 190000, repeat: 15000 });
+  assert.deepEqual(thresholds({}), { warn: 185000, force: 220000, repeat: 15000 });
   assert.deepEqual(thresholds({ PIRTEN_BUDGET_WARN_TOKENS: "100000", PIRTEN_BUDGET_FORCE_TOKENS: "120000" }),
     { warn: 100000, force: 120000, repeat: 15000 });
   assert.equal(stageFor(110000, { PIRTEN_BUDGET_WARN_TOKENS: "100000", PIRTEN_BUDGET_FORCE_TOKENS: "120000" }), "warn");
   assert.equal(stageFor(99000, { PIRTEN_BUDGET_WARN_TOKENS: "100000" }), "normal");
-  assert.equal(stageFor(190000, {}), "force");
+  assert.equal(stageFor(185000, {}), "warn");
+  assert.equal(stageFor(220000, {}), "force");
 });
 
 test("normal sessions get no hook output but record their tokens", (t) => {
@@ -61,25 +62,25 @@ test("normal sessions get no hook output but record their tokens", (t) => {
 test("warn stage injects additionalContext once and repeats after the step", (t) => {
   const dir = workspace(t);
   const env = envFor(dir);
-  let file = transcript(dir, 155000);
+  let file = transcript(dir, 186000);
   const first = handle({ session_id: "s-warn", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env);
   assert.equal(first.hookSpecificOutput.hookEventName, "PreToolUse");
-  assert.match(first.hookSpecificOutput.additionalContext, /155000/);
+  assert.match(first.hookSpecificOutput.additionalContext, /186000/);
   assert.match(first.hookSpecificOutput.additionalContext, /HANDOFF\.md/);
   assert.equal(handle({ session_id: "s-warn", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env), undefined);
 
-  file = transcript(dir, 170000);
+  file = transcript(dir, 205000);
   const later = handle({ session_id: "s-warn", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env);
-  assert.match(later.hookSpecificOutput.additionalContext, /170000/);
+  assert.match(later.hookSpecificOutput.additionalContext, /205000/);
 });
 
 test("force stage denies ordinary tools but lets HANDOFF.md work through", (t) => {
   const dir = workspace(t);
   const env = envFor(dir);
-  const file = transcript(dir, 195000);
+  const file = transcript(dir, 225000);
   const denied = handle({ session_id: "s-force", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "dotnet test" } }, env);
   assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
-  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /195000/);
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /225000/);
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /HANDOFF\.md/);
 
   const allowed = handle({ session_id: "s-force", hook_event_name: "PreToolUse", transcript_path: file,
@@ -90,7 +91,7 @@ test("force stage denies ordinary tools but lets HANDOFF.md work through", (t) =
 test("Stop blocks a premature finish and accepts a HANDOFF.md closing message", (t) => {
   const dir = workspace(t);
   const env = envFor(dir);
-  const file = transcript(dir, 160000);
+  const file = transcript(dir, 190000);
   const blocked = handle({ session_id: "s-stop", hook_event_name: "Stop", transcript_path: file, stop_hook_active: false,
     last_assistant_message: "都做完了，没有更多工作。" }, env);
   assert.equal(blocked.decision, "block");
