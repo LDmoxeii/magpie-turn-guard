@@ -1099,6 +1099,7 @@ export function onRequest(body, ctx) {
         advisory = location
         continue
       }
+      riskSignal(ctx, 'preflight')
       return ctx.reject(403, "百轮守护：" + location + "含" + reason + "，本次未发送至 Pirten。请在本地核实转许可权，勿删除版权声明。历史内容无法核实时，请用插件的「复制安全恢复指令」在新会话继续。")
     }
   }
@@ -1109,9 +1110,27 @@ export function onRequest(body, ctx) {
 
 export const events = ["error", "response.failed", "response.incomplete"]
 
+// Middleware has no filesystem access. Only a fixed category crosses into the
+// desktop log. The watcher also consumes usage.jsonl and the managed CLI stream.
+function riskSignal(ctx, reason) {
+  if (ctx.options?.pirtenAutoEnabled === true && !ctx.state?.pirtenRiskSent) {
+    if (ctx.state) ctx.state.pirtenRiskSent = true
+    console.log('[magpie-turn-guard] PIRTEN_RISK ' + reason)
+  }
+}
+
 function reportFailure(error, ctx) {
-  if (!ctx?.state?.guardReport || !error || typeof error !== "object") return
-  const message = [error.code, error.type, error.message].filter(v => typeof v === "string").join(" ")
+  if (!ctx?.state?.pirtenObserved) return
+  const message = typeof error === 'string' ? error
+    : [error.code, error.type, error.message, error.reason].filter(v => typeof v === 'string').join(' ')
+  if (/content[_ -](filter|policy)|policy[_ -]violation|safety[_ -](block|violation)|sensitive[_ -](data|information)|违规|不合规|敏感(信息|内容)|违反.{0,10}(政策|协议)/i.test(message)) {
+    riskSignal(ctx, 'policy')
+  } else if ([401, 403].includes(ctx.status) || /account[_ -](suspended|disabled|deactivated|banned)|authentication_error|账[号户].{0,8}(封禁|限制|暂停|冻结)/i.test(message)) {
+    riskSignal(ctx, 'access')
+  } else if (ctx.status === 402 || /insufficient_quota|usage_limit_reached|额度不足/i.test(message)) {
+    riskSignal(ctx, 'quota')
+  }
+  if (!ctx.state.guardReport) return
   let advice = "请核对会话和工具执行结果后再继续"
   if (/累计调用|会话已达.{0,8}轮|上下文.{0,18}上限|context_length_exceeded/i.test(message)) advice = "会话达到限制，请核对进度并通过 HANDOFF.md 交接"
   else if (/invalid_vault_reference|历史上下文引用无效/i.test(message)) advice = "历史引用失效，请使用安全恢复指令"
@@ -1129,15 +1148,17 @@ export function onEvent(event, ctx) {
 }
 
 export function onResponse(body, ctx) {
-  if (ctx?.status >= 400 || body?.status === "failed" || body?.status === "incomplete") {
-    reportFailure(body?.error || body?.incomplete_details || {}, ctx)
+  if (ctx?.status >= 400 || body?.status === "failed" || body?.status === "incomplete" || body?.error) {
+    reportFailure(body?.error || body?.incomplete_details || body || {}, ctx)
   }
 }
 
 export function onProvider(body, ctx) {
-  if (ctx?.state) ctx.state.guardReport = false
+  if (ctx?.state) {
+    ctx.state.pirtenObserved = false
+    ctx.state.guardReport = false
+  }
   if (!body || typeof body !== "object") return undefined
-  if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined
   const opts = resolveOptions(ctx ? ctx.options : undefined)
   if (!opts.enabled) return undefined
   const pirtenModel = isPirtenModel(body)
@@ -1148,7 +1169,10 @@ export function onProvider(body, ctx) {
     ? ctx.provider.id.trim().toLowerCase()
     : ""
 
-  if (providerId === "pirten" || pirtenModel) {
+  const pirten = providerId === 'pirten' || pirtenModel
+  if (ctx?.state) ctx.state.pirtenObserved = pirten && opts.pirtenGuardEnabled
+  if (/\/compact\/?$/.test(ctx?.path || '')) return undefined
+  if (pirten) {
     if (!opts.pirtenGuardEnabled) return undefined
     if (
       (protocol === "responses" || Array.isArray(body.input)) &&

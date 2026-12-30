@@ -14,6 +14,10 @@ import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
+# Magpie starts this file with python -I, without the script directory on sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pirten_risk import Breaker, Paused, error_reason, gateway_logs
+
 if sys.platform == "win32":
     import msvcrt
 else:
@@ -328,7 +332,8 @@ def budget_hook_args():
     ]
 
 
-def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
+def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None,
+           prompt=PROMPT, breaker=None):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
     elif provider == "openai" and isinstance(model, str) and model.startswith("pirten/"):
@@ -346,6 +351,10 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         command.extend(["--effort", effort])
     command.extend(hooks)
     command.append(prompt)
+    if breaker:
+        breaker.begin_worker(via_gateway=provider == 'magpie')
+        if managed and disconnected(0):
+            return
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                           encoding="utf-8", errors="replace",
@@ -357,8 +366,14 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         completed = False
         completed_at = 0.0
         thread_id = None
+        failure = None
         try:
             while True:
+                if breaker:
+                    breaker.check()
+                    if managed and disconnected(0):
+                        stop_process(process)
+                        return
                 try:
                     line = events.get(timeout=POLL_INTERVAL)
                 except queue.Empty:
@@ -377,30 +392,56 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                     event = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(event, dict):
+                    continue
                 if event.get("type") == "thread.started" and not thread_id:
                     thread_id = event.get("thread_id")
+                    if breaker:
+                        breaker.identify(thread_id)
                     print("新会话", thread_id, flush=True)
-                elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
+                elif event.get('type') in ('turn.failed', 'error'):
+                    detail = event.get('error') or event
+                    if isinstance(detail, dict):
+                        detail = ' '.join(str(detail.get(k, '')) for k in ('code', 'type', 'message'))
+                    failure = error_reason(str(detail)) or failure
+                    if breaker and (event['type'] == 'turn.failed' or failure in ('policy', 'access', 'quota')):
+                        breaker.trip(failure or 'worker', thread_id)
+                if show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
                     show = False
                     show_thread(thread_id)
-                elif event.get("type") == "item.completed":
+                if event.get("type") == "item.completed":
                     item = event.get("item", {})
                     if not managed and item.get("type") == "agent_message":
                         print(item.get("text", ""), flush=True)
                 elif event.get("type") == "turn.completed":
                     completed = True
                     completed_at = time.time()
+            if breaker:
+                breaker.check()
             if completed:
-                try:
-                    process.wait(timeout=max(1.0, EXIT_GRACE - (time.time() - completed_at)))
-                except subprocess.TimeoutExpired:
-                    pass
+                while process.poll() is None and time.time() - completed_at < EXIT_GRACE:
+                    if breaker:
+                        breaker.check()
+                        if managed and disconnected(0):
+                            break
+                    try:
+                        process.wait(timeout=POLL_INTERVAL)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
                 if process.poll() is None:
                     print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
                     stop_process(process)
             else:
+                if breaker:
+                    breaker.trip(failure or 'worker', thread_id)
                 stop_process(process)
                 raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
+            if breaker:
+                breaker.check()
+        except (Paused, OSError):
+            stop_process(process)
+            raise
         finally:
             stop.set()
             reader.join(timeout=2.0)
@@ -489,7 +530,7 @@ def touched_since(path, modified):
     return True
 
 
-def watch(project, home, binary, managed=False, desktop=False, show=False):
+def watch(project, home, binary, managed=False, desktop=False, show=False, breaker=None):
     if managed:
         watch_stdin()
     sessions = home / "sessions"
@@ -497,6 +538,8 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
         raise SystemExit("找不到本地 Codex 会话目录。")
     state = home / "magpie-turn-guard"
     state.mkdir(mode=0o700, exist_ok=True)
+    breaker = breaker or Breaker(state)
+    breaker.check()
     key = hashlib.sha256(os.fsencode(project)).hexdigest()
     with (state / key).open("a+") as lock:
         while True:
@@ -508,6 +551,8 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     raise SystemExit("此项目已有交接监听或续跑任务。")
                 if disconnected(1):
                     return
+                breaker.check()
+        breaker.check()
         if managed:
             if disconnected(0):
                 return
@@ -530,6 +575,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     return
             else:
                 time.sleep(2)
+            breaker.check()
             try:
                 current = handoff(target)
             except (FileNotFoundError, UnicodeError):
@@ -537,6 +583,9 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             if not current or (previous and previous[1] == current[1]):
                 continue
             modified, digest = current
+            if modified <= breaker.after:
+                previous = current
+                continue
             candidates = []
             for path in sessions.glob("*/*/*/rollout-*.jsonl"):
                 try:
@@ -554,6 +603,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     previous = current
                     print("未匹配到有效的 Pirten 完成事件，继续等待下一份交接。", flush=True)
                 continue
+            breaker.check()
             if handoff(target) != current or (managed and disconnected(0)):
                 continue
             lock.seek(0)
@@ -568,28 +618,22 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             candidate, source = candidates[0]
             base = PROMPT if target == project / "HANDOFF.md" else PROMPT_ELSEWHERE
             prompt = resume_prompt(target, base, last_reply(source))
-            if desktop:
-                previous = current
-                try:
-                    open_desktop(project, candidate[1], prompt)
-                except (OSError, subprocess.SubprocessError):
-                    print("无法打开 Codex 桌面，请在项目中新建对话并发送「阅读 HANDOFF.md 继续执行」。", flush=True)
-                    if not managed:
-                        sys.exit(1)
-                if not managed:
-                    return
-                continue
-            if not managed:
-                return launch(binary, project, *candidate, show=show,
-                              extra_dirs=workspace_roots(source, project), prompt=prompt)
             previous = current
             try:
-                launch(binary, project, *candidate, managed=True, show=show,
-                       extra_dirs=workspace_roots(source, project), prompt=prompt)
-                print('续跑结束，继续等待新交接。')
-            except (SystemExit, OSError) as error:
-                print(f'续跑失败，请在 Codex 检查会话。{error}', flush=True)
-                previous = handoff(target)
+                if desktop:
+                    breaker.check()
+                    if managed and disconnected(0):
+                        return
+                    open_desktop(project, candidate[1], prompt)
+                else:
+                    launch(binary, project, *candidate, managed=managed, show=show, breaker=breaker,
+                           extra_dirs=workspace_roots(source, project), prompt=prompt)
+            except (SystemExit, OSError, subprocess.SubprocessError):
+                breaker.trip('worker')
+            if not managed or disconnected(0):
+                return
+            if not desktop:
+                print('续跑结束，继续等待新交接。', flush=True)
 
 
 def codex_candidates():
@@ -623,18 +667,34 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
     mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
+    mode.add_argument('--risk-status', action='store_true', help='只读查看本机 Pirten 自动交接暂停原因')
+    mode.add_argument('--risk-reset', action='store_true', help='人工核对后解除暂停，不重发旧交接')
     args = parser.parse_args()
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    breaker = Breaker(home / 'magpie-turn-guard')
+    if args.risk_status or args.risk_reset:
+        if args.managed or args.prompt_project:
+            parser.error('请在独立终端管理暂停状态')
+        print(breaker.status() or '未记录暂停；不代表监听器正在运行。')
+        if args.risk_reset and breaker.reset():
+            print('已解除暂停。重新开启交接监听后，只接受此后新写的交接。')
+        sys.exit(0)
     directory = input("请输入需要续跑的项目根目录：").strip() if args.prompt_project else args.project
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
         parser.error("项目目录无效")
-    binary = codex_binary()
-    if (args.desktop or args.show_thread) and sys.platform != "darwin":
-        print("桌面交接需要 macOS。")
-        sys.exit(1)
-    if not binary and not args.desktop:
-        parser.error("请先安装 Codex CLI 并加入 PATH")
+    breaker.pause.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        watch(project, Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), binary, args.managed, args.desktop, args.show_thread)
+        breaker.monitor(*gateway_logs())
+        binary = codex_binary()
+        if (args.desktop or args.show_thread) and sys.platform != "darwin":
+            print("桌面交接需要 macOS。")
+            sys.exit(1)
+        if not binary and not args.desktop:
+            parser.error("请先安装 Codex CLI 并加入 PATH")
+        watch(project, home, binary, args.managed, args.desktop, args.show_thread, breaker)
+    except Paused as error:
+        print(error, flush=True)
+        sys.exit(3)
     except KeyboardInterrupt:
         sys.exit(130)

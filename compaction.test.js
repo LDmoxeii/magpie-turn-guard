@@ -283,6 +283,35 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
   }
 })
 
+test('managed risk signals survive disabled diagnostics, preserve replies and omit error text', t => {
+  const logs = []
+  t.mock.method(console, 'log', line => logs.push(line))
+  const context = { ...ctx, options: { ...ctx.options, pirtenAutoEnabled: true }, state: {} }
+  onProvider({ model: 'pirten/mock', input: [] }, context)
+  const event = { type: 'response.failed', response: { error: { code: 'content_policy_violation', message: 'private detail' } } }
+  const before = structuredClone(event)
+  assert.equal(onEvent(event, context), undefined)
+  assert.equal(onResponse({ status: 'failed', error: event.response.error }, context), undefined)
+  assert.deepEqual(event, before)
+  assert.deepEqual(logs, ['[magpie-turn-guard] PIRTEN_RISK policy'])
+  context.state = {}
+  context.status = 401
+  onProvider({ model: 'pirten/mock', input: [{ type: 'compaction' }] }, context)
+  onResponse({}, context)
+  assert.equal(logs[1], '[magpie-turn-guard] PIRTEN_RISK access')
+  context.status = 200
+  context.state = {}
+  onProvider({ model: 'pirten/mock', input: [] }, context)
+  onResponse({ error: { code: 'account_suspended' } }, context)
+  assert.equal(logs.pop(), '[magpie-turn-guard] PIRTEN_RISK access')
+  context.status = 403
+  context.state = {}
+  context.provider = { id: 'other' }
+  onProvider({ model: 'other/mock' }, context)
+  onResponse({}, context)
+  assert.equal(logs.length, 2)
+})
+
 test("structured errors produce one safe hint and never replay or rewrite output", t => {
   const logs = []
   t.mock.method(console, "log", message => logs.push(message))

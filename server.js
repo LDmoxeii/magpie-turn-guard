@@ -45,7 +45,8 @@ function startWatcher(project, label, desktop) {
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
   child.once('close', code => {
     if (watchers.get(project) === entry) watchers.delete(project)
-    if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
+    if (code === 3) console.error(entry.label, '自动交接已停止，请先用 pirten-auto.py --risk-status 核对，勿重发。')
+    else if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
   })
 }
 

@@ -25,6 +25,16 @@ test("Pirten preflight rejects restricted tool outputs without altering or discl
   }
 })
 
+test('managed preflight emits a fixed pause category only on rejection', t => {
+  const logs = []
+  t.mock.method(console, 'log', line => logs.push(line))
+  const context = { state: {}, options: { pirtenAutoEnabled: true, logCompactions: false }, reject: status => status }
+  assert.equal(onRequest({ model: 'pirten/mock', input: 'ordinary input' }, context), undefined)
+  assert.deepEqual(logs, [])
+  assert.equal(onRequest({ model: 'pirten/mock', input: 'SPDX-License-Identifier: AGPL-3.0-only' }, context), 403)
+  assert.deepEqual(logs, ['[magpie-turn-guard] PIRTEN_RISK preflight'])
+})
+
 test("Pirten preflight preserves ordinary text, license discussion and opaque data", () => {
   const context = { options: { providers: ["pirten"] }, reject: () => assert.fail() }
   const input = [{ role: "user", content: "比较 GPL 和 MIT；Copyright 2025 Example" },

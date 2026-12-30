@@ -46,6 +46,8 @@ usage() {
 
 用法:
   ./ctl.sh pirten-auto [项目目录]  等待一次 Pirten 交接，自动新建 Codex CLI 会话续跑
+  ./ctl.sh pirten-auto --risk-status  查看自动交接暂停状态
+  ./ctl.sh pirten-auto --risk-reset   人工核对后解除暂停，不重发旧交接
   ./ctl.sh install               安装并启用插件（零侵入热加载，无需重启）
   ./ctl.sh enable  | on          启用插件
   ./ctl.sh disable | off         关闭插件（保留已存参数）

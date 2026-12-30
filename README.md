@@ -53,7 +53,7 @@
 首次使用时，在「百轮守护」打开总开关和 Pirten 保护，填入一个或多个可信 Git 项目根目录的绝对路径，每行一个，勾选「启用 Pirten 交接监听」。等待自动保存，在 `magpie log` 确认「已开始监听 Pirten 交接」。需要本机 Windows、macOS 或 Linux（桌面交接仍仅 macOS）、Python 3.9+ 和 Codex CLI。保持 Magpie 插件宿主运行即可。Windows 下写入项目交接规则需要 PATH 中有 `bash`（如 Git for Windows），没有时跳过该步，不影响监听和续跑。
 
 - 仅在原会话使用直连供应商 ID `pirten`、Magpie 明确的 `pirten/模型名`，或 Codey 桌面线路的 `route-<线路>/pirten/<模型>` 时使用（续跑改用 `magpie` 供应商直连 `pirten/<模型>`）。聚合路由和其他别名无法确认目标，监听器会跳过。请在同一 Codex 配置环境运行。
-- 助手按规则写入包含目标、已完成、验证、下一步、约束的五节 `HANDOFF.md`，并以规则中的交接提示正常结束。`HANDOFF.md` 不在项目根（如双仓项目在另一工作区根）时，续跑提示会改为「请先阅读 HANDOFF.md（位置见项目 AGENTS.md）」。监听器检查启动后的文件变更和当前项目的本地 Codex 会话记录。旧文件、中断、普通完成均不会启动续跑。请避免同一项目同时进行多个交接。
+- 助手按规则写入包含目标、已完成、验证、下一步、约束的五节 `HANDOFF.md`，并以规则中的交接提示正常结束。`HANDOFF.md` 不在项目根（如双仓项目在另一工作区根）时，续跑提示会改为「请先阅读 HANDOFF.md（位置见项目 AGENTS.md）」。本分支会核对启动前尚未领取的有效交接；熔断解除后只接受解除之后新写的交接。中断和普通完成不触发续跑。请避免同一项目同时进行多个交接。
 - 插件宿主在缺少交接规则时将 Pirten 规则追加至项目 `AGENTS.md`，新开 Codex 会话加载。关闭开关会停止后续监听，项目规则保留。助手需在服务端上限前写好交接文件并正常结束。
 - 未勾选桌面模式时，后台用 `codex exec` 创建独立 CLI 会话，沿用项目、供应商和模型，使用 workspace-write 沙箱（原会话的 `runtime_workspace_roots` 还含其它目录时，为这些目录补 `--add-dir`）。需要审批时可用日志中的会话 ID 执行 `codex resume <会话ID>` 接手。每次有效交接仅启动一次，结束后继续等待下一份交接。
 - 监听器在本机核对 Codex 会话记录，保存项目锁及交接文件哈希。交接文件请排除隐私和凭据。旧版宿主或手动调试可在插件目录执行 `./ctl.sh pirten-auto --prompt-project`，此命令仅监听一次。
@@ -121,6 +121,23 @@ magpie plugin add ./magpie-turn-guard
   - 预警和硬限通过 `PreToolUse` / `PostToolUse` 的 `additionalContext` 注入；到硬限时只放行要写 `HANDOFF.md` 的工具调用；没写交接就停会被 `Stop` 拦下；`PreCompact` 拒绝自动压缩。
   - `pirten-auto.py` 通过 `-c hooks.*=` 把这三段 hook 传给 `codex exec`，并附 `--dangerously-bypass-hook-trust`。
   - 单元测试：`node --test pirten-budget-hook.test.mjs`。
+
+### 网关级熔断与人工恢复
+
+开启自动交接后，Python 监听器只增量读取启动后的 Magpie `usage.jsonl`、桌面 `app.log` 中的固定风险标记及自己启动的 CLI 事件。默认读取 `~/.config/magpie/usage.jsonl`（支持 `XDG_CONFIG_HOME` 和插件的 `MAGPIE_CONFIG_DIR`）；Windows 桌面日志为 `%LOCALAPPDATA%\magpie\logs\app.log`。应用日志是补充信号，不依赖「压缩日志」开关。首次经 Magpie 自动续跑前须已有可读的用量日志；直接使用 `pirten` 供应商、不经 Magpie 的请求只靠 CLI 事件，无法得到网关保护。
+
+- 本地授权预检拒绝、明确的 Pirten 内容安全/账号拒绝、认证失败或额度耗尽会暂停共享同一 `CODEX_HOME` 的所有项目。无法区分同一环境中不同 Pirten 账号。没有改写供应商响应，也不会关闭脱敏、预检或普通手动请求。
+- 仅与自动续跑会话匹配的普通请求失败（包括 429、服务错误、异常结束、已撞限）以及 CLI 启动失败、`turn.failed`、缺失 `turn.completed` 都会暂停，不会把它们记作违规。正常预算提醒和正常交接不是失败。监听器结束自己启动的后台 CLI，不结束桌面或其他手动会话。
+- 暂停原因见 `magpie log`；`$CODEX_HOME/magpie-turn-guard/pirten-paused.json`（默认 `~/.codex` 下）只保存首个原因类别、时间和可核对的会话 ID（如有）。插件或宿主重启、修改选项、切换项目均不会解除。网关日志是异步信号，不能撤回已经发出的请求，也不能读取平台事后质量审核。
+
+在插件目录使用与监听器相同的 `CODEX_HOME`，先查看状态，核对原会话与未提交改动。**先关交接监听，确认问题已处理后再手动解除**：
+
+```sh
+python -I pirten-auto.py --risk-status
+python -I pirten-auto.py --risk-reset
+```
+
+也可用 `./ctl.sh pirten-auto --risk-status` 和 `./ctl.sh pirten-auto --risk-reset`。解除只归档暂停记录，不启动会话、不清理项目领取记录。重新勾选交接监听，等下一份新交接。不要删除锁文件或重发已领取任务。
 
 ## 如何更新
 

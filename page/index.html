@@ -145,10 +145,11 @@
           <p class="hint">仅开启桌面新对话时预填草稿。全自动由 CLI 执行，桌面能否实时同步或停止取决于客户端，请勿重复发送。关闭桌面选项则仅后台执行。</p>
           <p class="hint">仅添加可信项目。首次启用会在缺少规则时追加项目 AGENTS.md，并核对本机 Codex 交接记录。后台 CLI 使用工作区写权限。关闭监听后可编辑目录。</p>
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
+          <p class="hint">预检拒绝、账号风险或续跑失败会暂停所有关联项目，重启不会解除。请查看 <code>magpie log</code>，关闭交接监听并核对原因后，在插件目录执行 <code>python -I pirten-auto.py --risk-reset</code>，再重新开启监听。不会重发旧交接。</p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">
-          插件对 <code>pirten</code> <strong>不折叠历史、不改写会话标识、不注入提醒，也不直接读写本地文件</strong>，因此单会话累计 100 次调用上限不会在网关侧强行绕过；达到官方 78 轮 / 180K tokens 交接点或 92 轮 / 230K tokens 临近上限时，中间件仅在 <code>magpie log</code> 输出只读预警。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
+          网关中间件对 <code>pirten</code> <strong>不折叠历史、不改写会话标识、不注入提醒，也不直接读写本地文件</strong>，因此单会话累计 100 次调用上限不会在网关侧强行绕过；达到官方 78 轮 / 180K tokens 交接点或 92 轮 / 230K tokens 临近上限时，中间件仅在 <code>magpie log</code> 输出只读预警。若旧版曾执行过 <code>sync-headers</code>，请在终端运行一次 <code>./ctl.sh clear-headers pirten</code> 清理。
         </p>
         <p class="hint">
           按 Pirten 交接规则，助手应在 78~80 轮或 180K~200K tokens 时写入 <code>HANDOFF.md</code> 并正常结束。首次添加项目规则后请新开会话加载。启用上方自动续跑后请保持 Magpie 运行。下方配置命令仅供手动安装规则，含 Codex 全局审批设置。
