@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import hashlib
 import json
 import os
@@ -17,10 +18,98 @@ if sys.platform == "win32":
     import msvcrt
 else:
     import fcntl
+    import select
 
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
 PROMPT_ELSEWHERE = "请先阅读 HANDOFF.md（位置见项目 AGENTS.md），核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+CONTINUE = (
+    "这是已授权的持续任务，当前版本只是接续起点：请按项目 AGENTS.md 的接续流程阅读项目规则、MISSION.md（如有）与 HANDOFF.md，"
+    "核对当前代码与进度后，从「下一步」继续完成剩余任务。"
+    "一版或一个子任务完成、交接清单写完都不代表整体完成；只要项目整体目标（见 MISSION.md，如有）尚未达成、用户未暂停且没有授权内无法解决的阻塞，"
+    "就按顺序继续推进下一项授权工作，不要停在阶段成果。"
+    "上下文预算比轮数更紧：你看不到确切的 token 数，而读大文件或长命令输出会让上下文每轮涨数千到上万 tokens——这类含大文件读取的迭代会话实测 40 轮就超过 200K、55 轮直接撞上 250K 硬上限被中断。"
+    "所以请自己数你已发出的模型回复轮次（只带工具调用的也算一轮）：到第 25 轮就应开始收尾，最迟到第 30 轮必须停止开新工作，先按 AGENTS.md 的交接规则写好 HANDOFF.md 并用最后一条消息收尾。"
+    "78～80 轮 / 180K～200K tokens 是官方上限提示，不是要等到的目标；上下文增长快时以上面的轮数为准。"
+    "交接时在 HANDOFF.md 第四节第一条指令之前单独写一行「下一场开场白：…」（写明下一版的迭代编号或要处理的具体模块，"
+    "说明这是已授权的持续任务、按 MISSION.md 继续推进且不要停在阶段成果），收尾消息中也附上这一行，并提示新开一个会话阅读 HANDOFF.md 继续执行。"
+    "仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+)
+
+NEXT_ITERATION = re.compile(r"下一?版\s*#?\s*(\d+)")
+ITERATION = re.compile(
+    r"第\s*(\d+)\s*版"
+    r"|(?:本|当前)?版\s*#?\s*(\d+)"
+    r"|迭代\s*#?\s*(\d+)"
+    r"|iteration\s*#?\s*(\d+)"
+    r"|^(\d+)\s*[·・:：\-—]",
+    re.IGNORECASE,
+)
+
+
+def clip(text, limit=48):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def handoff_subject(text):
+    """Name the iteration the handoff leads into, taken from its first heading, or None when it has none."""
+    heading = next((line.strip()[2:].strip() for line in text.splitlines() if line.strip().startswith("# ")), "")
+    if not heading:
+        return None
+    heading = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    match = NEXT_ITERATION.search(heading) or ITERATION.search(heading)
+    if not match:
+        return f"「{clip(heading)}」"
+    number = next(group for group in match.groups() if group)
+    topic = re.sub(r"^[\s·・:：\-—,，、]+|[·・:：\-—,，、\s]+$", "", heading[match.end():])
+    topic = re.sub(r"^(?:迭代|iteration)[\s·・:：\-—,，、]+", "", topic, flags=re.IGNORECASE)
+    return f"第 {number} 版迭代（{clip(topic)}）" if topic else f"第 {number} 版迭代"
+
+
+OPENING = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*|__)?下一场开场白(?:\*\*|__)?\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
+
+
+def handoff_opening(text):
+    """Return the next session opening written as '下一场开场白：…' in a handoff or reply, or None."""
+    match = OPENING.search(text or "")
+    if not match:
+        return None
+    opening = match.group(1).strip().strip("`").strip()
+    opening = opening.strip("“”\"")
+    return opening if opening and len(opening) <= 500 else None
+
+
+def last_reply(path):
+    """Return the last completed turn's final message from a rollout, or None."""
+    try:
+        with path.open("rb") as stream:
+            stream.readline()
+            message = None
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "event_msg":
+                    payload = record.get("payload") or {}
+                    if payload.get("type") == "task_complete":
+                        message = payload.get("last_agent_message") or ""
+            return message
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def resume_prompt(path, base=PROMPT, reply=None):
+    """Use the handoff's own 下一场开场白 line first, then the last reply's, then the title, else base."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        text = ""
+    opening = handoff_opening(text) or handoff_opening(reply or "")
+    if opening:
+        return opening if CONTINUE in opening else f"{opening}\n\n{CONTINUE}"
+    subject = handoff_subject(text)
+    return f"继续{subject}：{CONTINUE}" if subject else base
 
 
 def use_utf8_stdio():
@@ -99,8 +188,9 @@ def completed_session(path, project, modified):
                 message = data.get("last_agent_message") or ""
                 if (context_ready and model and started <= modified <= timestamp(record)
                         and "HANDOFF.md" in message
-                        and ("新开" in message or "新会话" in message)
-                        and ("继续执行" in message or "接续" in message)):
+                        and ("持续任务：HANDOFF" in message
+                             or (("新开" in message or "新会话" in message)
+                                 and ("继续执行" in message or "接续" in message)))):
                     result = (provider, model, effort)
         return result
 
@@ -115,8 +205,8 @@ def handoff(path):
     return path.stat().st_mtime, hashlib.sha256(content).hexdigest()
 
 
-def open_desktop(project, model):
-    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + PROMPT
+def open_desktop(project, model, base=PROMPT):
+    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + base
     query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
     subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -160,6 +250,58 @@ def stop_process(process):
             pass
 
 
+def pump_stdout(process, events, stop):
+    fd = process.stdout.fileno()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    pending = ""
+
+    def feed(text):
+        nonlocal pending
+        pending += text
+        while "\n" in pending:
+            line, pending = pending.split("\n", 1)
+            events.put(line.rstrip("\r"))
+
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.PeekNamedPipe.argtypes = [
+                wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+            ]
+            kernel32.PeekNamedPipe.restype = wintypes.BOOL
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            while not stop.is_set():
+                available = wintypes.DWORD(0)
+                if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                    break
+                if not available.value:
+                    stop.wait(0.2)
+                    continue
+                chunk = os.read(fd, min(available.value, 65536))
+                if not chunk:
+                    break
+                feed(decoder.decode(chunk))
+        else:
+            while not stop.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready:
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                feed(decoder.decode(chunk))
+        feed(decoder.decode(b"", final=True))
+        if pending:
+            events.put(pending)
+    except (OSError, ValueError):
+        pass
+    finally:
+        events.put(None)
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
@@ -178,60 +320,62 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                           encoding="utf-8", errors="replace",
                           stderr=subprocess.DEVNULL if managed else None) as process:
         events = queue.Queue()
-
-        def pump():
-            for raw in process.stdout:
-                events.put(raw)
-            events.put(None)
-
-        reader = threading.Thread(target=pump, daemon=True)
+        stop = threading.Event()
+        reader = threading.Thread(target=pump_stdout, args=(process, events, stop), daemon=True)
         reader.start()
         completed = False
         completed_at = 0.0
         thread_id = None
-        while True:
-            try:
-                line = events.get(timeout=POLL_INTERVAL)
-            except queue.Empty:
-                if completed and time.time() - completed_at >= EXIT_GRACE:
-                    break
-                if process.poll() is None:
-                    continue
-                reader.join(timeout=1.0)
+        try:
+            while True:
                 try:
-                    line = events.get_nowait()
+                    line = events.get(timeout=POLL_INTERVAL)
                 except queue.Empty:
+                    if completed and time.time() - completed_at >= EXIT_GRACE:
+                        break
+                    if process.poll() is None:
+                        continue
+                    reader.join(timeout=1.0)
+                    try:
+                        line = events.get_nowait()
+                    except queue.Empty:
+                        break
+                if line is None:
                     break
-            if line is None:
-                break
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event.get("type") == "thread.started" and not thread_id:
-                thread_id = event.get("thread_id")
-                print("新会话", thread_id, flush=True)
-            elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
-                show = False
-                show_thread(thread_id)
-            elif event.get("type") == "item.completed":
-                item = event.get("item", {})
-                if not managed and item.get("type") == "agent_message":
-                    print(item.get("text", ""), flush=True)
-            elif event.get("type") == "turn.completed":
-                completed = True
-                completed_at = time.time()
-        if completed:
-            try:
-                process.wait(timeout=max(1.0, EXIT_GRACE - (time.time() - completed_at)))
-            except subprocess.TimeoutExpired:
-                pass
-            if process.poll() is None:
-                print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("type") == "thread.started" and not thread_id:
+                    thread_id = event.get("thread_id")
+                    print("新会话", thread_id, flush=True)
+                elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
+                    show = False
+                    show_thread(thread_id)
+                elif event.get("type") == "item.completed":
+                    item = event.get("item", {})
+                    if not managed and item.get("type") == "agent_message":
+                        print(item.get("text", ""), flush=True)
+                elif event.get("type") == "turn.completed":
+                    completed = True
+                    completed_at = time.time()
+            if completed:
+                try:
+                    process.wait(timeout=max(1.0, EXIT_GRACE - (time.time() - completed_at)))
+                except subprocess.TimeoutExpired:
+                    pass
+                if process.poll() is None:
+                    print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
+                    stop_process(process)
+            else:
                 stop_process(process)
-        else:
-            stop_process(process)
-            raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
+                raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
+        finally:
+            stop.set()
+            reader.join(timeout=2.0)
+            if not reader.is_alive():
+                process.stdout.close()
+            process.stdout = None
 
 
 stdin_closed = threading.Event()
@@ -390,11 +534,12 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             lock.flush()
             os.fsync(lock.fileno())
             candidate, source = candidates[0]
-            prompt = PROMPT if target == project / "HANDOFF.md" else PROMPT_ELSEWHERE
+            base = PROMPT if target == project / "HANDOFF.md" else PROMPT_ELSEWHERE
+            prompt = resume_prompt(target, base, last_reply(source))
             if desktop:
                 previous = current
                 try:
-                    open_desktop(project, candidate[1])
+                    open_desktop(project, candidate[1], prompt)
                 except (OSError, subprocess.SubprocessError):
                     print("无法打开 Codex 桌面，请在项目中新建对话并发送「阅读 HANDOFF.md 继续执行」。", flush=True)
                     if not managed:
