@@ -1,4 +1,5 @@
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -7,19 +8,19 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
 if sys.platform == "win32":
     import msvcrt
+    import threading
 else:
     import fcntl
+    import select
 
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
-PROMPT_ELSEWHERE = "请先阅读 HANDOFF.md（位置见项目 AGENTS.md），核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
 
 
 def use_utf8_stdio():
@@ -35,16 +36,18 @@ def timestamp(record):
 
 
 def route(provider, model):
-    if provider == "codey_router":
-        return isinstance(model, str) and bool(re.fullmatch(r"route-[0-9A-Za-z-]+/pirten/[A-Za-z0-9_.-]+", model))
     if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/)?[A-Za-z0-9_.-]+", model):
         return False
     return provider == "pirten" or (provider == "magpie" and model.startswith("pirten/"))
 
 
-def in_project(meta, project):
-    roots = meta.get("runtime_workspace_roots")
-    return meta.get("cwd") == str(project) or (isinstance(roots, list) and str(project) in roots)
+def same_project(cwd, project):
+    if not isinstance(cwd, str):
+        return False
+    if sys.platform == "win32":
+        path = Path(cwd)
+        return path == project or (path.is_absolute() and path.resolve() == project)
+    return cwd == str(project)
 
 
 def completed_session(path, project, modified):
@@ -53,12 +56,11 @@ def completed_session(path, project, modified):
         if first.get("type") != "session_meta":
             return None
         meta = first["payload"]
-        if not in_project(meta, project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
+        if not same_project(meta.get("cwd"), project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
             return None
         provider = meta.get("model_provider")
-        if provider not in ("pirten", "magpie", "codey_router"):
+        if provider not in ("pirten", "magpie"):
             return None
-        cwd = meta.get("cwd")
         active = model = effort = result = None
         context_ready = False
         for line in stream:
@@ -69,7 +71,7 @@ def completed_session(path, project, modified):
             if record.get("type") == "turn_context":
                 if not active or data.get("turn_id") != active:
                     continue
-                if (data.get("cwd") != cwd or not route(provider, data.get("model"))
+                if (not same_project(data.get("cwd"), project) or not route(provider, data.get("model"))
                         or (model and model != data["model"])):
                     active = None
                     continue
@@ -132,17 +134,13 @@ def show_thread(thread_id):
         print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
 
 
-def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
-    if provider == "codey_router":
-        provider, model = "magpie", model.split("/", 1)[1]
+def launch(binary, project, provider, model, effort=None, managed=False, show=False):
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
-    for directory in extra_dirs or ():
-        command.extend(["--add-dir", directory])
     if effort:
         command.extend(["--effort", effort])
-    command.append(prompt)
+    command.append(PROMPT)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                           encoding="utf-8", errors="replace",
@@ -170,68 +168,43 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
             raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
 
 
-stdin_closed = threading.Event()
-
-
 def watch_stdin():
+    fd = sys.stdin.fileno()
+    if sys.platform != "win32":
+        return lambda timeout: bool(select.select([fd], [], [], timeout)[0])
+
+    closed = threading.Event()
+
     def probe():
+        # The host only closes this pipe. Avoid holding a buffered reader lock at shutdown.
         try:
-            sys.stdin.buffer.read(1)
-        except Exception:
+            os.read(fd, 1)
+        except OSError:
             pass
         finally:
-            stdin_closed.set()
+            closed.set()
+
     threading.Thread(target=probe, daemon=True).start()
-
-
-def disconnected(timeout):
-    return stdin_closed.wait(timeout)
+    return closed.wait
 
 
 def lock_file(stream):
     if sys.platform == "win32":
         stream.seek(0)
-        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            # The Windows CRT reports a conflicting byte-range lock as EACCES.
+            if exc.errno != errno.EACCES:
+                raise
+            raise BlockingIOError(errno.EAGAIN, "project locked") from exc
     else:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def handoff_target(project, sessions):
-    target = project / "HANDOFF.md"
-    if target.exists():
-        return target
-    for path in sessions.glob("*/*/*/rollout-*.jsonl"):
-        try:
-            with path.open("rb") as stream:
-                first = json.loads(stream.readline())
-            meta = first.get("payload") or {}
-            roots = meta.get("runtime_workspace_roots")
-            if meta.get("cwd") == str(project) and isinstance(roots, list) and str(project) in roots:
-                for root in roots:
-                    candidate = Path(root) / "HANDOFF.md"
-                    if candidate.is_file():
-                        return candidate
-        except (OSError, ValueError, AttributeError):
-            continue
-    return target
-
-
-def workspace_roots(path, project):
-    try:
-        with path.open("rb") as stream:
-            meta = json.loads(stream.readline()).get("payload") or {}
-    except (OSError, ValueError):
-        return []
-    roots = meta.get("runtime_workspace_roots")
-    if not isinstance(roots, list):
-        return []
-    return [root for root in roots
-            if isinstance(root, str) and root != str(project) and Path(root).is_dir()]
-
-
 def watch(project, home, binary, managed=False, desktop=False, show=False):
     if managed:
-        watch_stdin()
+        disconnected = watch_stdin()
     sessions = home / "sessions"
     if not managed and not sessions.is_dir():
         raise SystemExit("找不到本地 Codex 会话目录。")
@@ -243,7 +216,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             try:
                 lock_file(lock)
                 break
-            except OSError:
+            except BlockingIOError:
                 if not managed:
                     raise SystemExit("此项目已有交接监听或续跑任务。")
                 if disconnected(1):
@@ -251,17 +224,23 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
         if managed:
             if disconnected(0):
                 return
-            if project == Path('/') or not (project / '.git').exists():
+            if project == project.parent or not (project / '.git').exists():
                 print('请选择已信任的 Git 项目根目录')
                 sys.exit(1)
             bash = shutil.which('bash')
             if bash:
-                subprocess.run([bash, str(Path(__file__).with_name('ctl.sh')), 'pirten-handoff', '--project', str(project)],
-                               env={**os.environ, 'MAGPIE_PIRTEN_PROJECT_ONLY': '1', 'PYTHONIOENCODING': 'utf-8'},
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+                env = {**os.environ, "MAGPIE_PIRTEN_PROJECT_ONLY": "1",
+                       "MAGPIE_PIRTEN_PYTHON": Path(sys.executable).as_posix(), "PYTHONIOENCODING": "utf-8"}
+                script = Path(__file__).with_name("ctl.sh").as_posix()
+                try:
+                    subprocess.run([bash, script, "pirten-handoff", "--project", str(project)],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+                except (OSError, subprocess.CalledProcessError):
+                    print("项目交接规则配置失败，请检查 Bash、Python 和项目写入权限。", flush=True)
+                    sys.exit(1)
             else:
                 print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
-        target = handoff_target(project, sessions)
+        target = project / "HANDOFF.md"
         since = time.time()
         previous = handoff(target)
         print("已开始监听 Pirten 交接。" if managed else "等待本项目下一次 Pirten 交接，Ctrl+C 取消。", flush=True)
@@ -285,7 +264,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                         continue
                     candidate = completed_session(path, project, modified)
                     if candidate:
-                        candidates.append((candidate, path))
+                        candidates.append(candidate)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     continue
             if len(candidates) > 1:
@@ -306,12 +285,10 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             lock.write(digest)
             lock.flush()
             os.fsync(lock.fileno())
-            candidate, source = candidates[0]
-            prompt = PROMPT if target == project / "HANDOFF.md" else PROMPT_ELSEWHERE
             if desktop:
                 previous = current
                 try:
-                    open_desktop(project, candidate[1])
+                    open_desktop(project, candidates[0][1])
                 except (OSError, subprocess.SubprocessError):
                     print("无法打开 Codex 桌面，请在项目中新建对话并发送「阅读 HANDOFF.md 继续执行」。", flush=True)
                     if not managed:
@@ -320,12 +297,10 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     return
                 continue
             if not managed:
-                return launch(binary, project, *candidate, show=show,
-                              extra_dirs=workspace_roots(source, project), prompt=prompt)
+                return launch(binary, project, *candidates[0], show=show)
             previous = current
             try:
-                launch(binary, project, *candidate, managed=True, show=show,
-                       extra_dirs=workspace_roots(source, project), prompt=prompt)
+                launch(binary, project, *candidates[0], managed=True, show=show)
                 print('续跑结束，继续等待新交接。')
             except (SystemExit, OSError):
                 print('续跑失败，请在 Codex 检查会话。')

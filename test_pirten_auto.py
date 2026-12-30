@@ -1,13 +1,20 @@
-import io
+import errno
+import os
+import subprocess
+import sys
 import json
 import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
+
+
+def setUpModule():
+    runner["use_utf8_stdio"]()
 
 
 class DesktopTests(unittest.TestCase):
@@ -59,27 +66,52 @@ class DesktopTests(unittest.TestCase):
 
 
 class WindowsCompatTests(unittest.TestCase):
-    def test_disconnected_follows_stdin_probe_without_select(self):
-        event = runner["stdin_closed"]
-        event.clear()
-        self.addCleanup(event.clear)
-        self.assertFalse(runner["disconnected"](0))
-        event.set()
-        self.assertTrue(runner["disconnected"](0))
-        self.assertTrue(runner["disconnected"](1))
+    def test_stdin_pipe_detects_host_shutdown(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, patch("sys.stdin", reader):
+            with os.fdopen(write_fd, "wb"):
+                disconnected = runner["watch_stdin"]()
+                self.assertFalse(disconnected(0))
+            self.assertTrue(disconnected(5))
+            self.assertTrue(disconnected(0))
 
-    def test_watch_stdin_sets_event_at_eof(self):
-        event = runner["stdin_closed"]
-        event.clear()
-        self.addCleanup(event.clear)
-        with patch("sys.stdin", io.TextIOWrapper(io.BytesIO(b""))):
-            runner["watch_stdin"]()
-            self.assertTrue(event.wait(5))
-
-    def test_lock_file_locks_empty_file(self):
+    def test_invalid_project_exits_with_stdin_open(self):
         with tempfile.TemporaryDirectory() as directory:
-            with (Path(directory) / "lock").open("a+") as stream:
-                runner["lock_file"](stream)
+            script = Path(__file__).with_name("pirten-auto.py")
+            env = dict(os.environ, CODEX_HOME=directory)
+            fake = Path(directory) / ("codex.exe" if os.name == "nt" else "codex")
+            fake.touch(mode=0o755)
+            env["PATH"] = directory
+            with subprocess.Popen([sys.executable, "-I", "-u", str(script), "--managed", directory],
+                                  env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc:
+                try:
+                    self.assertEqual(proc.wait(timeout=10), 1)
+                    self.assertIn("Git 项目", proc.stdout.read().decode("utf-8"))
+                    self.assertNotIn(b"Fatal Python error", proc.stderr.read())
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_lock_contention_and_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lock"
+            with path.open("a+") as second:
+                with path.open("a+") as first:
+                    runner["lock_file"](first)
+                    with self.assertRaises(BlockingIOError):
+                        runner["lock_file"](second)
+                runner["lock_file"](second)
+
+    def test_io_error_is_not_lock_contention(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / "sessions").mkdir()
+            error = OSError(errno.EIO, "disk error")
+            with patch.dict(runner["watch"].__globals__, lock_file=Mock(side_effect=error)):
+                with self.assertRaises(OSError) as raised:
+                    runner["watch"](project, project, "codex")
+                self.assertEqual(raised.exception.errno, errno.EIO)
 
     def test_launch_decodes_child_stdout_as_utf8(self):
         with patch("subprocess.Popen") as spawn:
@@ -88,84 +120,3 @@ class WindowsCompatTests(unittest.TestCase):
             process.stdout = [json.dumps({"type": "turn.completed"})]
             runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
-
-class CodeyRouterTests(unittest.TestCase):
-    def test_codey_router_route_model_completes_session(self):
-        with tempfile.TemporaryDirectory() as directory:
-            project = Path(directory) / "product"
-            other = Path(directory) / "evolution"
-            project.mkdir()
-            other.mkdir()
-            path = project / "rollout.jsonl"
-            records = []
-
-            def add(kind, **payload):
-                records.append(json.dumps(dict(type=kind, payload=payload,
-                                               timestamp=f"1970-01-01T00:00:0{len(records)}Z")))
-
-            add("session_meta", cwd=str(project), source="vscode", model_provider="codey_router",
-                runtime_workspace_roots=[str(project), str(other)])
-            add("event_msg", type="task_started", turn_id="t1")
-            add("turn_context", cwd=str(project), model="route-my75ba87-9hoh75/pirten/gpt-6.3-astra",
-                effort="xhigh", turn_id="t1")
-            add("event_msg", type="task_complete", turn_id="t1",
-                last_agent_message="已到交接点，请新开一个会话，阅读 HANDOFF.md 继续执行")
-            path.write_text("\n".join(records) + "\n")
-            self.assertTrue(runner["route"]("codey_router", "route-my75ba87-9hoh75/pirten/gpt-6.3-astra"))
-            self.assertFalse(runner["route"]("codey_router", "other/model"))
-            self.assertEqual(runner["completed_session"](path, project, 2.5),
-                             ("codey_router", "route-my75ba87-9hoh75/pirten/gpt-6.3-astra", "xhigh"))
-
-    def test_launch_maps_codey_router_to_magpie_gateway(self):
-        with patch("subprocess.Popen") as spawn:
-            process = spawn.return_value.__enter__.return_value
-            process.wait.return_value = 0
-            process.stdout = [json.dumps({"type": "turn.completed"})]
-            runner["launch"]("codex", "C:/demo", "codey_router",
-                             "route-my75ba87-9hoh75/pirten/gpt-6.3-astra", "xhigh", managed=True)
-            command = spawn.call_args.args[0]
-            self.assertEqual(command[command.index("-c") + 1], 'model_provider="magpie"')
-            self.assertEqual(command[command.index("--model") + 1], "pirten/gpt-6.3-astra")
-
-    def test_handoff_target_accepts_sibling_workspace_root(self):
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory) / "home"
-            sessions = home / "sessions" / "2026" / "12" / "30"
-            sessions.mkdir(parents=True)
-            project = Path(directory) / "product"
-            other = Path(directory) / "evolution"
-            project.mkdir()
-            other.mkdir()
-            handoff = other / "HANDOFF.md"
-            handoff.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
-            rollout = sessions / "rollout-x.jsonl"
-            rollout.write_text(json.dumps({"type": "session_meta", "payload": {
-                "cwd": str(project), "source": "vscode", "model_provider": "codey_router",
-                "runtime_workspace_roots": [str(project), str(other)]}}) + "\n", encoding="utf-8")
-            self.assertEqual(runner["handoff_target"](project, home / "sessions"), handoff)
-            own = project / "HANDOFF.md"
-            own.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
-            self.assertEqual(runner["handoff_target"](project, home / "sessions"), own)
-
-class CodeyWorkspaceTests(unittest.TestCase):
-    def test_workspace_roots_lists_other_existing_roots(self):
-        with tempfile.TemporaryDirectory() as directory:
-            project = Path(directory) / "product"
-            other = Path(directory) / "evolution"
-            project.mkdir()
-            other.mkdir()
-            path = project / "rollout.jsonl"
-            path.write_text(json.dumps({"type": "session_meta", "payload": {
-                "cwd": str(project), "runtime_workspace_roots": [str(project), str(other), str(project / "missing")]}}) + "\n")
-            self.assertEqual(runner["workspace_roots"](path, project), [str(other)])
-
-    def test_launch_adds_writable_roots_and_prompt(self):
-        with patch("subprocess.Popen") as spawn:
-            process = spawn.return_value.__enter__.return_value
-            process.wait.return_value = 0
-            process.stdout = [json.dumps({"type": "turn.completed"})]
-            runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True,
-                             extra_dirs=["C:/other"], prompt="continue here")
-            command = spawn.call_args.args[0]
-            self.assertEqual(command[command.index("--add-dir") + 1], "C:/other")
-            self.assertEqual(command[-1], "continue here")
