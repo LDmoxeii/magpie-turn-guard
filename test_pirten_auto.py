@@ -169,3 +169,27 @@ class CodeyWorkspaceTests(unittest.TestCase):
             command = spawn.call_args.args[0]
             self.assertEqual(command[command.index("--add-dir") + 1], "C:/other")
             self.assertEqual(command[-1], "continue here")
+
+class HandoffPhrasingTests(unittest.TestCase):
+    def test_handoff_summary_without_literal_checkpoint_word(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = project / "rollout.jsonl"
+            records = []
+
+            def add(kind, **payload):
+                records.append(json.dumps(dict(type=kind, payload=payload,
+                                               timestamp=f"1970-01-01T00:00:0{len(records)}Z")))
+
+            add("session_meta", cwd=directory, source="vscode", model_provider="codey_router",
+                runtime_workspace_roots=[directory])
+            add("event_msg", type="task_started", turn_id="t1")
+            add("turn_context", cwd=directory, model="route-my75ba87-9hoh75/pirten/gpt-6.3-astra",
+                effort="xhigh", turn_id="t1")
+            add("event_msg", type="task_complete", turn_id="t1",
+                last_agent_message="已按 AGENTS.md 第五节完成收尾，五节交接记录已写入 HANDOFF.md。\n"
+                                   "请新开一个会话，首句直接发送：`阅读 HANDOFF.md 继续执行`，即可接续。\n"
+                                   "持续任务：HANDOFF｜第 13 版待提交合入。")
+            path.write_text("\n".join(records) + "\n")
+            self.assertEqual(runner["completed_session"](path, project, 2.5),
+                             ("codey_router", "route-my75ba87-9hoh75/pirten/gpt-6.3-astra", "xhigh"))
