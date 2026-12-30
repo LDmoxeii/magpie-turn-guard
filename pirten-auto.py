@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import subprocess
@@ -39,7 +40,9 @@ def route(provider, model):
         return isinstance(model, str) and bool(re.fullmatch(r"route-[0-9A-Za-z-]+/pirten/[A-Za-z0-9_.-]+", model))
     if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/)?[A-Za-z0-9_.-]+", model):
         return False
-    return provider == "pirten" or (provider == "magpie" and model.startswith("pirten/"))
+    if provider in ("magpie", "openai"):
+        return model.startswith("pirten/")
+    return provider == "pirten"
 
 
 def in_project(meta, project):
@@ -56,7 +59,7 @@ def completed_session(path, project, modified):
         if not in_project(meta, project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
             return None
         provider = meta.get("model_provider")
-        if provider not in ("pirten", "magpie", "codey_router"):
+        if provider not in ("pirten", "magpie", "codey_router", "openai"):
             return None
         cwd = meta.get("cwd")
         active = model = effort = result = None
@@ -133,9 +136,35 @@ def show_thread(thread_id):
         print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
 
 
+EXIT_GRACE = 30.0
+POLL_INTERVAL = 1.0
+
+
+def stop_process(process):
+    if process.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        else:
+            process.terminate()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
+    elif provider == "openai" and isinstance(model, str) and model.startswith("pirten/"):
+        provider = "magpie"
     command = [binary, "exec", "--cd", str(project), "--sandbox", "danger-full-access",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
@@ -148,9 +177,33 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                           encoding="utf-8", errors="replace",
                           stderr=subprocess.DEVNULL if managed else None) as process:
+        events = queue.Queue()
+
+        def pump():
+            for raw in process.stdout:
+                events.put(raw)
+            events.put(None)
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
         completed = False
+        completed_at = 0.0
         thread_id = None
-        for line in process.stdout:
+        while True:
+            try:
+                line = events.get(timeout=POLL_INTERVAL)
+            except queue.Empty:
+                if completed and time.time() - completed_at >= EXIT_GRACE:
+                    break
+                if process.poll() is None:
+                    continue
+                reader.join(timeout=1.0)
+                try:
+                    line = events.get_nowait()
+                except queue.Empty:
+                    break
+            if line is None:
+                break
             try:
                 event = json.loads(line)
             except ValueError:
@@ -167,7 +220,17 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                     print(item.get("text", ""), flush=True)
             elif event.get("type") == "turn.completed":
                 completed = True
-        if process.wait() or not completed:
+                completed_at = time.time()
+        if completed:
+            try:
+                process.wait(timeout=max(1.0, EXIT_GRACE - (time.time() - completed_at)))
+            except subprocess.TimeoutExpired:
+                pass
+            if process.poll() is None:
+                print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
+                stop_process(process)
+        else:
+            stop_process(process)
             raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
 
 
