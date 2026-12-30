@@ -186,6 +186,78 @@ class RiskTests(unittest.TestCase):
             RUN['launch']('synthetic', self.home, 'magpie', 'pirten/demo', managed=True,
                           breaker=guard or self.guard)
 
+    def network(self, **changes):
+        values = {'req': 'pirten/demo', 'request_type': 'stream', 'in': 0, 'out': 0,
+                  'status': 502, 'err': 'Post "https://example.invalid/v1/responses": EOF'}
+        self.append(**{**values, **changes})
+
+    def test_cli_recovers_in_place_and_only_matching_success_clears_failures(self):
+        self.stop = Mock()
+        # The first HTTP failure can arrive before thread.started is consumed.
+        def stream():
+            self.network()
+            yield json.dumps(START)
+            yield json.dumps({'type': 'error', 'message': 'Reconnecting...'})
+            self.network(status=200, stop='completed', out=12, err='', session=OTHER)
+            self.network(status=200, stop='completed', out=12, err='', req='pirten/other')
+            self.network(status=200, stop='completed', out=12, err='', kind='probe')
+            self.network(status=200, stop='completed', out=12, err='')
+            for _ in range(3):
+                self.network(status=503, upstream_status=503, err_type='api_error', err='temporarily unavailable')
+            self.network(status=200, stop='completed', out=12, err='')
+            yield json.dumps(END)
+        self.launch(stream())
+        self.stop.assert_not_called()
+        self.assertIsNone(self.guard.status())
+        self.assertEqual(self.guard.retry_count, 0)
+
+    def test_network_burst_cap_and_deadline(self):
+        self.guard.begin_worker(model='pirten/demo')
+        self.guard.identify(WORKER)
+        with patch('pirten_risk.time.monotonic', return_value=10):
+            self.network()
+            self.network(status=200, stop='completed', out=12, err='', session=OTHER)
+            self.network(status=200, stop='completed', out=12, err='', req='pirten/other')
+            self.network(status=200, stop='completed', out=12, err='', kind='probe')
+            self.guard.check()
+            self.assertEqual(self.guard.retry_count, 1)
+        with patch('pirten_risk.time.monotonic', return_value=249):
+            self.network(status=504, upstream_status=504, err='timeout')
+            self.guard.check()
+        with patch('pirten_risk.time.monotonic', return_value=250), self.assertRaises(Paused):
+            self.guard.check()
+        self.assertEqual(self.reason(), 'gateway')
+
+    def test_fourth_failure_pauses_even_if_cli_would_retry_again(self):
+        self.guard.begin_worker(model='pirten/demo')
+        self.guard.identify(WORKER)
+        for _ in range(3):
+            self.network(err='Post "https://example.invalid/v1/responses": dial tcp example.invalid:443: i/o timeout')
+            self.guard.check()
+        self.network()
+        with self.assertRaises(Paused):
+            self.guard.check()
+        self.assertEqual(self.reason(), 'gateway')
+
+    def test_retry_window_cannot_hide_terminal_or_risky_events(self):
+        for change, expected in [({'out': 1}, 'gateway'), ({'stop': 'incomplete'}, 'gateway'),
+                                 ({'status': 499}, 'gateway'), ({'upstream_status': 401}, 'access'),
+                                 ({'status': 403, 'rejected': True}, 'preflight'),
+                                 ({'err_type': 'content_filter'}, 'policy'), ({'status': 429}, 'quota'),
+                                 ({'status': 402, 'session': OTHER}, 'quota')]:
+            with self.subTest(change=change):
+                guard = Breaker(self.state)
+                guard.monitor(self.usage, self.app)
+                guard.begin_worker(model='pirten/demo')
+                guard.identify(WORKER)
+                self.network()
+                guard.check()
+                self.network(**change)
+                with self.assertRaises(Paused):
+                    guard.check()
+                self.assertEqual(self.reason(), expected)
+                guard.reset()
+
     def test_worker_trip_stops_only_owned_child_no_relaunch(self):
         self.stop = Mock()
         def stream():

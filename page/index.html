@@ -145,7 +145,7 @@
           <p class="hint">仅开启桌面新对话时预填草稿。全自动由 CLI 执行，桌面能否实时同步或停止取决于客户端，请勿重复发送。关闭桌面选项则仅后台执行。</p>
           <p class="hint">仅添加可信项目。首次启用会在缺少规则时追加项目 AGENTS.md，并核对本机 Codex 交接记录。后台 CLI 使用工作区写权限。关闭监听后可编辑目录。</p>
           <p class="hint" id="pirten-auto-status" aria-live="polite"></p>
-          <p class="hint">预检拒绝、账号风险或续跑失败会暂停所有关联项目，重启不会解除。请查看 <code>magpie log</code>，关闭交接监听并核对原因后，在插件目录执行 <code>python -I pirten-auto.py --risk-reset</code>，再重新开启监听。不会重发旧交接。</p>
+          <p class="hint">零用量临时网络故障允许同一 CLI 有限重试，不另派会话。预检拒绝、账号风险或最终失败会暂停所有关联项目，重启不会解除。请查看 <code>magpie log</code>，关闭交接监听并核对原因后，在插件目录执行 <code>python -I pirten-auto.py --risk-reset</code>，再重新开启监听。不会重发旧交接。</p>
         </div>
         <div class="pirten-guide-title">合规声明与官方交接说明</div>
         <p class="hint">

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,6 +60,60 @@ def usage_reason(row):
             row.get('stop') in ('failed', 'error', 'incomplete') or row.get('err_type') or row.get('err')):
         return reason or 'gateway'
     return None
+
+
+# The CLI retries HTTP requests in-place. We never replay a Worker automatically.
+MAX_RETRIES = 3
+RETRY_WINDOW = 240
+CONNECT_ERROR = re.compile(r'Post "https?://[^"]+": (?:EOF|(?:dial tcp|read tcp|write tcp|net/http:|tls:).*'
+                           r'(?:timeout|connection reset by peer|connection refused|forcibly closed by the remote host\.))', re.I)
+
+
+def stream_matches(row, model):
+    return (model and row.get('provider') == 'pirten' and row.get('req') == model and
+            row.get('ep') == '/v1/responses' and row.get('request_type') == 'stream' and
+            not (row.get('source') or row.get('computer') or row.get('via') or row.get('kind') == 'probe'))
+
+
+def empty_attempt(row):
+    return (row.get('in') == row.get('out') == 0 and not row.get('cache_read') and not row.get('cache_write')
+            and not row.get('stop') and not row.get('rejected'))
+
+
+def transient_failure(row):
+    """Called only for a matched stream with ordinary 'gateway' classification."""
+    if not empty_attempt(row):
+        return False
+    status = row.get('status')
+    upstream = row.get('upstream_status')
+    if status == 502 and upstream is None:
+        return not row.get('err_type') and bool(CONNECT_ERROR.fullmatch(str(row.get('err', ''))))
+    return (status in (502, 503, 504) and upstream == status and
+            row.get('err_type') in (None, 'api_error', 'server_error', 'overloaded_error', 'service_unavailable'))
+
+
+def verify_empty_failure(ledger, session, model):
+    """Require only zero-usage transport failures, optionally followed by cancellation."""
+    found = canceled = False
+    with ledger.open('rb') as stream:
+        for line in stream:
+            if session.encode() not in line:
+                continue
+            row = json.loads(line)
+            if session not in (row.get('session'), row.get('native_session')):
+                continue
+            if (canceled or not line.endswith(b'\n') or not stream_matches(row, model) or
+                    usage_reason(row) != 'gateway'):
+                raise ValueError('网关记录包含拒绝或不匹配的请求，不可恢复首派')
+            if transient_failure(row):
+                found = True
+            elif (found and row.get('status') == 499 and row.get('err_type') == 'agent_canceled' and
+                  not row.get('upstream_status') and empty_attempt(row)):
+                canceled = True
+            else:
+                raise ValueError('网关记录包含用量或非临时网络故障，不可恢复首派')
+    if not found:
+        raise ValueError('找不到原会话的网关失败证据')
 
 
 class Tail:
@@ -130,7 +185,10 @@ class Breaker:
         self.usage = self.app = None
         self.last_worker = None
         self.starting = False
-        self.early_failures = {}
+        self.early_events = {}
+        self.retry_model = None
+        self.retry_count = 0
+        self.retry_deadline = None
 
     def review_time(self):
         try:
@@ -183,41 +241,77 @@ class Breaker:
         except OSError:
             self.trip('monitor')
 
-    def begin_worker(self, via_gateway=True):
+    def begin_worker(self, via_gateway=True, model=None):
         self.check()
         # A fresh profile can start listening before Magpie creates the log,
         # but an unattended launch must not silently run without a ledger.
         if via_gateway and self.usage is not None and not self.usage.path.is_file():
             self.trip('monitor')
         self.starting = True
-        self.early_failures.clear()
+        self.retry_model = model if via_gateway else None
+        self.early_events.clear()
 
     def identify(self, worker):
         if not isinstance(worker, str) or not worker:
             self.trip('worker')
         self.last_worker = worker
         self.starting = False
-        reason = self.early_failures.pop(worker, None)
-        self.early_failures.clear()
-        if reason:
-            self.trip(reason, worker)
+        events = self.early_events.pop(worker, ())
+        self.early_events.clear()
+        for signal, at in events:
+            self.apply_signal(signal, at)
+
+    def apply_signal(self, signal, at):
+        if signal == 'recovered':
+            self.retry_count = 0
+            self.retry_deadline = None
+        elif signal == 'transient':
+            if self.retry_count >= MAX_RETRIES:
+                self.trip('gateway', self.last_worker)
+            if not self.retry_count:
+                self.retry_deadline = at + RETRY_WINDOW
+            self.retry_count += 1
+        else:
+            self.trip(signal, self.last_worker)
+
+    def finish_worker(self, *, completed=False):
+        self.check()
+        # The final usage row may trail turn.completed. Never transfer a pending
+        # failure to the next worker or acknowledge a failed retry as finished.
+        if completed and self.retry_count:
+            until = time.monotonic() + 2
+            while self.retry_count and time.monotonic() < until:
+                time.sleep(0.1)
+                self.check()
+        if self.retry_count:
+            self.trip('gateway', self.last_worker)
+        self.retry_model = None
 
     def observe(self, row):
         reason = usage_reason(row)
-        if not reason:
-            return
-        sessions = [s for s in (row.get('session'), row.get('native_session')) if isinstance(s, str) and s]
+        sessions = {s for s in (row.get('session'), row.get('native_session')) if isinstance(s, str) and s}
         if reason in ('preflight', 'policy', 'access') or (reason == 'quota' and
                 429 not in (row.get('status'), row.get('upstream_status'))):
             self.trip(reason, row.get('session'))
-        # Only attribute ordinary request failures to the managed worker,
-        # including delayed rows after it exited. A fast response may be logged
-        # before we have consumed thread.started: hold only its id and category.
+        if not self.starting and self.last_worker not in sessions:
+            return
+        signal = reason
+        if stream_matches(row, self.retry_model):
+            if reason == 'gateway' and transient_failure(row):
+                signal = 'transient'
+            elif (not reason and row.get('status') == 200 and row.get('stop') == 'completed' and
+                  isinstance(row.get('out'), int) and row['out'] > 0):
+                signal = 'recovered'
+        if not signal:
+            return
         if self.last_worker in sessions:
-            self.trip(reason, self.last_worker)
-        if self.starting:
+            if self.starting and reason:
+                self.trip(reason, self.last_worker)  # Late failure of the previous worker.
+            self.apply_signal(signal, time.monotonic())
+        elif self.starting:
+            # Log writes may precede thread.started. Keep the order, not the raw rows.
             for session in sessions:
-                self.early_failures.setdefault(session, reason)
+                self.early_events.setdefault(session, []).append((signal, time.monotonic()))
 
     def check(self):
         status = self.status()
@@ -239,3 +333,5 @@ class Breaker:
                     self.trip(signal[1].decode('ascii'))
         except (OSError, ValueError, RecursionError):
             self.trip('monitor')
+        if self.retry_deadline is not None and time.monotonic() >= self.retry_deadline:
+            self.trip('gateway', self.last_worker)

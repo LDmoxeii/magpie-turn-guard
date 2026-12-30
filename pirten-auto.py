@@ -393,7 +393,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
     else:
         command.append(prompt)
     if breaker:
-        breaker.begin_worker(via_gateway=provider == 'magpie')
+        breaker.begin_worker(via_gateway=provider == 'magpie', model=model)
         if managed and disconnected(0):
             if worker:
                 worker.interrupted()
@@ -467,7 +467,9 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                     if isinstance(detail, dict):
                         detail = ' '.join(str(detail.get(k, '')) for k in ('code', 'type', 'message'))
                     failure = error_reason(str(detail)) or failure
-                    if breaker and (event['type'] == 'turn.failed' or failure in ('policy', 'access', 'quota')):
+                    if breaker and (event['type'] == 'turn.failed' or failure in ('policy', 'access', 'quota', 'limit')):
+                        if not failure:
+                            breaker.finish_worker()
                         if worker:
                             worker.failure = failure or 'turn_failed'
                         breaker.trip(failure or 'worker', thread_id)
@@ -501,6 +503,8 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                         print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
                     stop_process(process)
             else:
+                if breaker and not failure:
+                    breaker.finish_worker()
                 if worker:
                     worker.failure = failure or ('missing_completion' if thread_id else 'missing_thread_id')
                 if breaker:
@@ -508,7 +512,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 stop_process(process)
                 raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
             if breaker:
-                breaker.check()
+                breaker.finish_worker(completed=True)
             if worker:
                 worker.save('finished', handoff_pending=pending_handoff(worker, final_message))
         except (Paused, OSError):
@@ -775,7 +779,7 @@ def codex_binary(candidates=None):
     return candidates[0] if candidates else None
 
 
-def dispatch(scope, prompt, breaker):
+def dispatch(scope, prompt, breaker, *, retry_of=None):
     state = breaker.pause.parent
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     breaker.monitor(*gateway_logs())
@@ -784,7 +788,11 @@ def dispatch(scope, prompt, breaker):
         last = workers.receipt(state, project)
         if not acquired:
             return {'status': 'error', 'reason': 'busy', 'message': '项目正在检查交接或运行，请查状态，勿重发'}
-        if last and scope['request_id'] and scope['request_id'] == last['request_id']:
+        if retry_of is not None:
+            # Recheck the failed attempt while holding the normal dispatch/handoff lease.
+            scope, prompt = workers.recovery(state, project, scope['request_id'], retry_of,
+                                             breaker.reviewed, breaker.usage.path)
+        elif last and scope['request_id'] and scope['request_id'] == last['request_id']:
             return dict(last, status='error', reason='duplicate', message='已有同一请求的派发记录，未重复启动')
         if workers.pending(last, state, project, breaker.after):
             return dict(last, status='error', reason='handoff_pending', message='已有待领取交接，未重复启动')
@@ -792,6 +800,8 @@ def dispatch(scope, prompt, breaker):
             # Without a lease holder the previous supervisor exited unexpectedly.
             breaker.trip('worker', last['thread_id'])
         worker = workers.Worker(state, scope, first=True)
+        if retry_of is not None:
+            worker.scope['retry_of'] = retry_of
         provider = 'codey_router' if scope['model'].startswith('route-') else 'magpie'
         try:
             run_worker(codex_binary(), project, provider, scope['model'], scope['effort'], breaker=breaker,
@@ -802,11 +812,29 @@ def dispatch(scope, prompt, breaker):
         return None  # thread.started already sent the only response.
 
 
+def retry_command(args, breaker):
+    project, request_id, thread = args.check_retry or args.retry_failed or args.retry_child
+    project = str(workers.directory(project, 'project'))
+    if not request_id or not SESSION.fullmatch(thread):
+        raise ValueError('须指定原请求 ID 和失败会话 UUID')
+    if args.check_retry:
+        paused = breaker.pause.exists()
+        marker = breaker.pause if paused else breaker.reviewed
+        scope, _ = workers.recovery(breaker.pause.parent, project, request_id, thread, marker, gateway_logs()[0])
+        return dict(scope, status='eligible', retry_of=thread, paused=paused)
+    breaker.check()
+    if args.retry_child:
+        return dispatch(dict(project=project, request_id=request_id), None, breaker, retry_of=thread)
+    return workers.background(Path(__file__).resolve(), b'', project, retry=[project, request_id, thread])
+
+
 def worker_command(args, breaker):
     try:
         if args.managed or args.prompt_project or args.project is not None:
             raise ValueError('派发和查询不能混用监听参数')
-        if args.worker_status is not None:
+        if args.check_retry or args.retry_failed or args.retry_child:
+            result = retry_command(args, breaker)
+        elif args.worker_status is not None:
             project = workers.directory(args.worker_status, 'project')
             result = workers.receipt(breaker.pause.parent, project) or {'status': 'unknown'}
         else:
@@ -819,6 +847,8 @@ def worker_command(args, breaker):
                 result = workers.background(Path(__file__).resolve(), payload, scope['project'])
     except Paused as exc:
         result = {'status': 'failed', 'reason': 'paused', 'message': str(exc)}
+    except workers.RetryRefused as exc:
+        result = {'status': 'error', 'reason': 'retry_refused', 'message': str(exc)}
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         result = {'status': 'error', 'reason': 'invalid_request' if isinstance(exc, ValueError) else 'io_error',
                   'message': str(exc)}
@@ -843,6 +873,10 @@ if __name__ == "__main__":
     mode.add_argument('--dispatch', action='store_true', help='从标准输入读取 JSON，首次派发独立 Pirten Worker')
     mode.add_argument('--dispatch-child', action='store_true', help=argparse.SUPPRESS)
     mode.add_argument('--worker-status', metavar='PROJECT', help='查询项目最近一次派发或其接续的回执')
+    retry_args = ('PROJECT', 'REQUEST_ID', 'FAILED_THREAD_ID')
+    mode.add_argument('--check-retry', nargs=3, metavar=retry_args, help='只读核对首派零用量网络故障的恢复条件')
+    mode.add_argument('--retry-failed', nargs=3, metavar=retry_args, help='人工解除暂停后，按原任务恢复一次空首场')
+    mode.add_argument('--retry-child', nargs=3, metavar=retry_args, help=argparse.SUPPRESS)
     mode.add_argument('--risk-status', action='store_true', help='只读查看本机 Pirten 自动交接暂停原因')
     mode.add_argument('--risk-reset', action='store_true', help='人工核对后解除暂停，不重发旧交接')
     args = parser.parse_args()
@@ -859,7 +893,8 @@ if __name__ == "__main__":
         sys.exit(0)
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     breaker = Breaker(home / 'magpie-turn-guard')
-    if args.dispatch or args.dispatch_child or args.worker_status is not None:
+    if (args.dispatch or args.dispatch_child or args.worker_status is not None or
+            args.check_retry or args.retry_failed or args.retry_child):
         sys.exit(worker_command(args, breaker))
     if args.risk_status or args.risk_reset:
         if args.managed or args.prompt_project:

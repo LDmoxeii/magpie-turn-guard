@@ -204,6 +204,54 @@ for _ in range(150):
         self.assertEqual(workers.receipt(self.state, self.project)['reason'], 'turn_failed')
         self.assertEqual(json.loads(self.guard.pause.read_bytes())['session'], FIRST)
 
+    def test_manual_recovery_requires_original_empty_failure_and_consumes_it_once(self):
+        request = (str(self.project), self.data['request_id'], FIRST)
+        entry = {'provider': 'pirten', 'session': FIRST, 'native_session': FIRST, 'req': 'pirten/demo',
+                 'ep': '/v1/responses', 'request_type': 'stream', 'in': 0, 'out': 0, 'status': 502,
+                 'err': 'Post "https://example.invalid/v1/responses": EOF'}
+        def failed():
+            yield events(FIRST)[0]
+            self.usage.write_text(json.dumps(entry) + '\n', encoding='utf-8')
+            yield json.dumps({'type': 'turn.failed'})
+        self.first(failed())
+        self.assertEqual(json.loads(self.guard.pause.read_bytes())['reason'], 'gateway')
+        day = self.home / 'sessions/2026/12/30'
+        day.mkdir(parents=True)
+        path = day / f'rollout-demo-{FIRST}.jsonl'
+        def record(kind, **payload):
+            return json.dumps(dict(type=kind, payload=payload)) + '\n'
+        prompt = self.data['prompt']
+        original = ''.join([
+            record('session_meta', source='exec', id=FIRST, model_provider='magpie', cwd=str(self.project),
+                   runtime_workspace_roots=[str(self.project), str(self.impl)]),
+            record('event_msg', type='task_started', turn_id='t'),
+            record('turn_context', turn_id='t', cwd=str(self.project), model='pirten/demo', effort='high'),
+            record('response_item', type='message', role='user', content=[dict(type='input_text', text='AGENTS')]),
+            record('response_item', type='message', role='user', content=[dict(type='input_text', text=prompt)]),
+            record('event_msg', type='item_completed', thread_id=FIRST, turn_id='t',
+                   item=dict(type='UserMessage', content=[dict(type='text', text=prompt)])),
+            record('event_msg', type='token_count', info=None),
+        ])
+        path.write_text(original, encoding='utf-8')
+        with self.usage.open('a') as out:
+            out.write(json.dumps(dict(entry, status=499, err_type='agent_canceled', err='canceled')) + '\n')
+        self.assertEqual(json.loads(self.cli('--check-retry', *request).stdout)['status'], 'eligible')
+        self.assertEqual(json.loads(self.cli('--retry-failed', *request).stdout)['reason'], 'paused')
+        self.guard.reset()
+        self.assertEqual(json.loads(self.cli('--dispatch').stdout)['reason'], 'duplicate')
+        path.write_text(original + record('response_item', type='function_call'), encoding='utf-8')
+        self.assertEqual(json.loads(self.cli('--retry-failed', *request).stdout)['reason'], 'retry_refused')
+        path.write_text(original, encoding='utf-8')
+        spawn, process = self.spawn(events(NEXT, 'done'))
+        with patch.dict(CLI, {'codex_binary': lambda: 'synthetic'}), patch('subprocess.Popen', spawn), \
+                patch.object(workers, 'reply') as reply:
+            AUTO['dispatch'](self.data, 'replacement ignored', AUTO['Breaker'](self.state), retry_of=FIRST)
+        self.scoped_command(spawn, 'high')
+        process.stdin.buffer.write.assert_called_once_with(prompt.encode())
+        ack = reply.call_args.args[0]
+        self.assertEqual((ack['thread_id'], ack['retry_of'], ack['request_id']), (NEXT, FIRST, request[1]))
+        self.assertEqual(json.loads(self.cli('--retry-failed', *request).stdout)['reason'], 'retry_refused')
+
     def test_missing_thread_cannot_return_success(self):
         result, reply, _, _ = self.first([events(FIRST)[-1]])
         reply.assert_not_called()

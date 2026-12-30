@@ -8,7 +8,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 
-from pirten_risk import SESSION
+from pirten_risk import SESSION, verify_empty_failure
 
 EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent')
 
@@ -103,6 +103,87 @@ def scoped_session(state, session):
             and (state / 'workers' / session).is_file())
 
 
+def original_prompt(path, scope, thread):
+    """Recover only the submitted item, never the AGENTS/environment user messages."""
+    turn = context = prompt = user_input = None
+    with path.open('rb') as stream:
+        first = json.loads(stream.readline())
+        meta = first['payload']
+        if (first['type'] != 'session_meta' or meta['id'] != thread or meta['source'] != 'exec' or
+                meta['model_provider'] not in ('magpie', 'openai') or meta['cwd'] != scope['project'] or
+                set(meta['runtime_workspace_roots']) != {scope['project'], *scope['extra_dirs']}):
+            raise ValueError('原会话来源或工作区与回执不匹配')
+        for line in stream:
+            if not line.endswith(b'\n'):
+                raise ValueError('原会话记录未写完')
+            record = json.loads(line)
+            kind, data = record['type'], record['payload']
+            event = data.get('type')
+            if kind == 'world_state':
+                continue
+            if kind == 'response_item' and event in ('message', 'additional_tools') and data.get('role') == 'developer':
+                continue
+            if kind == 'response_item' and event == 'message' and data.get('role') == 'user' and prompt is None:
+                user_input = data['content']
+                continue
+            if kind == 'turn_context' and turn and context is None and data['turn_id'] == turn:
+                context = data
+                continue
+            if kind == 'event_msg':
+                if event == 'task_started' and turn is None:
+                    turn = data['turn_id']
+                    continue
+                if event == 'thread_settings_applied' or (event == 'token_count' and data['info'] is None):
+                    continue
+                if (event == 'item_completed' and data['item']['type'] == 'UserMessage' and prompt is None
+                        and data['thread_id'] == thread and data['turn_id'] == turn and context):
+                    item, = data['item']['content']
+                    if item['type'] == 'text' and user_input == [{'type': 'input_text', 'text': item['text']}]:
+                        prompt = item['text']
+                        continue
+            raise ValueError('原会话已有进展或存在无法确认的事件，不可重放')
+    if (not prompt or prompt.startswith('本场交接文件：') or context['model'] != scope['model'] or
+            context['cwd'] != scope['project'] or (scope.get('effort') and context.get('effort') != scope['effort'])):
+        raise ValueError('原会话不符合空首场条件或模型配置不匹配')
+    return prompt
+
+
+class RetryRefused(ValueError):
+    pass
+
+
+def recovery(state, project, request_id, thread, incident, ledger):
+    try:
+        return _recovery(state, project, request_id, thread, incident, ledger)
+    except (OSError, json.JSONDecodeError, UnicodeError, TypeError, KeyError, AttributeError) as exc:
+        raise RetryRefused('恢复所需的回执、网关或会话记录缺失或损坏') from exc
+    except ValueError as exc:
+        raise RetryRefused(str(exc)) from exc
+
+
+def _recovery(state, project, request_id, thread, incident, ledger):
+    last = receipt(state, project)
+    if (not last or not request_id or last.get('request_id') != request_id or last.get('thread_id') != thread or
+            last.get('status') != 'failed' or last.get('reason') != 'paused' or last.get('handoff_pending') or
+            last.get('project') != str(project) or not scoped_session(state, thread)):
+        raise ValueError('项目最近失败回执、请求 ID 与原 Worker 会话不匹配')
+    marker = json.loads(incident.read_bytes())
+    if marker.get('reason') != 'gateway' or marker.get('session') != thread:
+        raise ValueError('没有匹配该会话的网关暂停记录')
+    verify_empty_failure(ledger, thread, last['model'])
+    paths = list((state.parent / 'sessions').glob(f'*/*/*/rollout-*-{thread}.jsonl'))
+    if len(paths) != 1 or paths[0].is_symlink():
+        raise ValueError('未找到唯一原会话记录')
+    prompt = original_prompt(paths[0], last, thread)
+    data = {key: last[key] for key in ('project', 'extra_dirs', 'handoff_dir', 'model', 'request_id')}
+    if last.get('effort'):
+        data['effort'] = last['effort']
+    scope, prompt = request(dict(data, prompt=prompt))
+    if any(scope[key] != data[key] for key in ('project', 'extra_dirs', 'handoff_dir')):
+        raise ValueError('原工作区路径已改变')
+    return scope, prompt
+
+
 class Worker:
     def __init__(self, state, scope, *, first=False):
         self.state = state
@@ -148,12 +229,13 @@ def environment(project):
     return env
 
 
-def background(script, payload, project):
+def background(script, payload, project, *, retry=None):
     # Only the handshake flows back to the GM. The supervisor keeps the pipes
     # to codex, tails the gateway and owns the execution lease until CLI exit.
     options = ({'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
                if sys.platform == 'win32' else {'start_new_session': True})
-    child = subprocess.Popen([sys.executable, '-I', '-u', str(script), '--dispatch-child'], cwd=project,
+    args = ['--retry-child', *retry] if retry else ['--dispatch-child']
+    child = subprocess.Popen([sys.executable, '-I', '-u', str(script), *args], cwd=project,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              env=environment(project), **options)
     with child.stdin:
