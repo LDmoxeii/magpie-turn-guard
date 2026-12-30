@@ -5,3 +5,4 @@ dist/
 *.zip
 *.tgz
 *.log
+__pycache__/

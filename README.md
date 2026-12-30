@@ -111,6 +111,17 @@ magpie plugin add github:q80480305/magpie-turn-guard
 magpie plugin add ./magpie-turn-guard
 ```
 
+## 自维护分支（Codey / Windows 版）
+
+本仓库的 `codey` 分支是本地自维护版本（fork 自 `q80480305/magpie-turn-guard`），不再等待上游合并；上游有更新时再 `git fetch upstream` 按需借鉴。
+
+- 安装 spec：`github:LDmoxeii/magpie-turn-guard#codey`（`magpie plugin update` 会跟这个分支）。
+- 自动续跑的 token 预算改由 `pirten-budget-hook.mjs` 按会话 transcript 里最近一条真实 `input_tokens`（`token_usage_record` / `token_count`）判断，不再按轮数估算：
+  - 默认 `warn=150000`、`force=190000`、`repeat=15000`；可用环境变量 `PIRTEN_BUDGET_WARN_TOKENS`、`PIRTEN_BUDGET_FORCE_TOKENS`、`PIRTEN_BUDGET_REPEAT_TOKENS` 覆盖；状态目录默认 `%LOCALAPPDATA%\Pirten\codex-auto-budget`（`PIRTEN_BUDGET_STATE_DIR` 可改）。
+  - 预警和硬限通过 `PreToolUse` / `PostToolUse` 的 `additionalContext` 注入；到硬限时只放行要写 `HANDOFF.md` 的工具调用；没写交接就停会被 `Stop` 拦下；`PreCompact` 拒绝自动压缩。
+  - `pirten-auto.py` 通过 `-c hooks.*=` 把这三段 hook 传给 `codex exec`，并附 `--dangerously-bypass-hook-trust`。
+  - 单元测试：`node --test pirten-budget-hook.test.mjs`。
+
 ## 如何更新
 
 - **从 GitHub 默认分支安装**时，Magpie 检测到新提交后会在「插件 › 已安装」显示更新。可在该页更新，或用 `magpie plugin update` 更新所有可更新的插件。此插件默认手动更新，按需在插件页面开启自动更新。

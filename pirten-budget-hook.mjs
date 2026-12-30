@@ -1,0 +1,203 @@
+#!/usr/bin/env node
+// Token-accurate context budget warnings for `codex exec` sessions started by pirten-auto.py.
+// Wired in through `-c hooks.*=` overrides; reads the session transcript (rollout jsonl) for the
+// latest model input token count and talks to the model through hookSpecificOutput.additionalContext.
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const LIMIT_TOKENS = 250_000;
+const DEFAULTS = Object.freeze({ warn: 150_000, force: 190_000, repeat: 15_000 });
+const MAX_TAIL_BYTES = 8 * 1024 * 1024;
+
+function positiveInt(raw, fallback) {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+export function thresholds(env = process.env) {
+  const warn = positiveInt(env.PIRTEN_BUDGET_WARN_TOKENS, DEFAULTS.warn);
+  const force = Math.max(positiveInt(env.PIRTEN_BUDGET_FORCE_TOKENS, DEFAULTS.force), warn + 1);
+  const repeat = positiveInt(env.PIRTEN_BUDGET_REPEAT_TOKENS, DEFAULTS.repeat);
+  return { warn, force, repeat };
+}
+
+// Latest model input size for the session: token_usage_record (written as the response lands) or
+// event_msg/token_count. Both carry the real provider-reported input token count.
+export function lastInputTokens(transcriptPath) {
+  if (!transcriptPath) return null;
+  let size;
+  try {
+    size = statSync(transcriptPath).size;
+  } catch {
+    return null;
+  }
+  const length = Math.min(size, MAX_TAIL_BYTES);
+  const buffer = Buffer.alloc(length);
+  const fd = openSync(transcriptPath, "r");
+  try {
+    readSync(fd, buffer, 0, length, size - length);
+  } finally {
+    closeSync(fd);
+  }
+  const lines = buffer.toString("utf8").split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.includes('"token_count"') && !line.includes('"token_usage_record"')) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const payload = record.payload || {};
+    let tokens = null;
+    if (record.type === "event_msg" && payload.type === "token_count") {
+      tokens = payload.info?.last_token_usage?.input_tokens;
+    } else if (record.type === "token_usage_record") {
+      tokens = payload.usage?.input_tokens;
+    }
+    if (Number.isSafeInteger(tokens) && tokens >= 0) return tokens;
+  }
+  return null;
+}
+
+export function stageFor(tokens, env = process.env) {
+  const { warn, force } = thresholds(env);
+  if (tokens >= force) return "force";
+  if (tokens >= warn) return "warn";
+  return "normal";
+}
+
+export function stateFile(sessionId, env = process.env) {
+  const root = env.PIRTEN_BUDGET_STATE_DIR || join(env.LOCALAPPDATA || env.TEMP || tmpdir(), "Pirten", "codex-auto-budget");
+  return join(root, `${encodeURIComponent(sessionId || "unknown")}.json`);
+}
+
+function readState(file) {
+  try {
+    const state = JSON.parse(readFileSync(file, "utf8"));
+    return state && typeof state === "object" ? state : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeState(file, state) {
+  mkdirSync(dirname(file), { recursive: true });
+  const temporary = `${file}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(state)}\n`);
+  renameSync(temporary, file);
+}
+
+export function warnMessage(tokens) {
+  return `【上下文预算预警】本会话模型输入已 ${tokens} tokens（Pirten 硬上限 ${LIMIT_TOKENS}，只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)}）。`
+    + "请马上收束：不要再读大文件或开新工作；按 AGENTS.md 写好 HANDOFF.md 五节（§4 第一条指令前单独一行「下一场开场白：…」），"
+    + "收尾消息也附上这一行并提示新开会话阅读 HANDOFF.md 继续执行，写完即停。";
+}
+
+export function forceMessage(tokens) {
+  return `【上下文预算硬限】本会话模型输入已 ${tokens} tokens，距 Pirten ${LIMIT_TOKENS} 上限只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)} tokens。`
+    + "现在不能再做普通工作：只能用 apply_patch 一次性更新 HANDOFF.md（五节齐全，「下一场开场白：…」行放在 §4 第一条指令前），"
+    + "然后用一条简短的最终消息收尾并附上该行。";
+}
+
+export function isHandoffCall(input) {
+  try {
+    return JSON.stringify(input?.tool_input ?? "").includes("HANDOFF.md");
+  } catch {
+    return false;
+  }
+}
+
+export function handoffMessage(message) {
+  const text = String(message || "");
+  return /\bHANDOFF\.md\b/i.test(text) || /^持续任务[：:]\s*(?:COMPLETED|BLOCKED|PAUSED)\b/m.test(text);
+}
+
+function shouldWarn(state, tokens, repeat) {
+  if (!Number.isSafeInteger(state.warnedAt) || state.warnedAt > tokens) return true;
+  return tokens - state.warnedAt >= repeat;
+}
+
+// Returns the hook stdout JSON object for one hook event, or undefined when nothing should be said.
+export function handle(input, env = process.env) {
+  const tokens = lastInputTokens(input?.transcript_path);
+  if (tokens == null) return undefined;
+  const { repeat } = thresholds(env);
+  const stage = stageFor(tokens, env);
+  const event = input?.hook_event_name;
+  const file = input?.session_id ? stateFile(input.session_id, env) : null;
+  const state = file ? readState(file) : {};
+  let output;
+
+  if (event === "PreToolUse") {
+    if (stage === "force") {
+      if (!isHandoffCall(input)) {
+        output = {
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            permissionDecisionReason: forceMessage(tokens),
+          },
+        };
+      }
+    } else if (stage === "warn" && shouldWarn(state, tokens, repeat)) {
+      state.warnedAt = tokens;
+      output = { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warnMessage(tokens) } };
+    }
+  } else if (event === "PostToolUse") {
+    if (stage !== "normal" && shouldWarn(state, tokens, repeat)) {
+      state.warnedAt = tokens;
+      output = {
+        hookSpecificOutput: {
+          hookEventName: "PostToolUse",
+          additionalContext: stage === "force" ? forceMessage(tokens) : warnMessage(tokens),
+        },
+      };
+    }
+  } else if (event === "Stop") {
+    if (stage !== "normal" && !input.stop_hook_active && !handoffMessage(input.last_assistant_message)) {
+      output = { decision: "block", reason: stage === "force" ? forceMessage(tokens) : warnMessage(tokens) };
+    }
+  } else if (event === "PreCompact") {
+    output = {
+      continue: false,
+      stopReason: "上下文预算由 pirten-budget-hook 监控：不自动压缩，请按交接规则写 HANDOFF.md 后收尾。",
+      systemMessage: "已阻止自动压缩；请写 HANDOFF.md 后收尾。",
+    };
+  }
+
+  if (file) {
+    state.tokens = tokens;
+    state.stage = stage;
+    state.updatedAt = new Date().toISOString();
+    writeState(file, state);
+  }
+  return output;
+}
+
+async function main() {
+  let raw = "";
+  for await (const chunk of process.stdin) raw += chunk;
+  let input;
+  try {
+    input = JSON.parse(raw);
+  } catch (error) {
+    process.stderr.write(`pirten-budget-hook: invalid stdin JSON: ${error.message}\n`);
+    return;
+  }
+  let output;
+  try {
+    output = handle(input);
+  } catch (error) {
+    // Never block the session because the budget guard itself failed.
+    process.stderr.write(`pirten-budget-hook: ${error.stack ?? error}\n`);
+    return;
+  }
+  if (output) process.stdout.write(`${JSON.stringify(output)}\n`);
+}
+
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) await main();

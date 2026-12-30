@@ -241,7 +241,7 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     // Genuine >=180K token text -> triggers handoff warning
     const hugeTextBody = {
       input: [
-        { role: "user", content: "x".repeat(600000) },
+        { role: "user", content: "x".repeat(800000) },
         { role: "assistant", content: "ok" },
       ],
     }

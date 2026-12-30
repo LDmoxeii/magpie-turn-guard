@@ -364,6 +364,23 @@ class LaunchExitTests(unittest.TestCase):
         self.assertIsNotNone(process.poll())
 
 
+class BudgetHookTests(unittest.TestCase):
+    def test_launch_wires_token_budget_hooks(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
+            command = spawn.call_args.args[0]
+            self.assertIn("--dangerously-bypass-hook-trust", command)
+            joined = "\n".join(command)
+            self.assertIn("hooks.PreToolUse=[", joined)
+            self.assertIn("hooks.Stop=[", joined)
+            self.assertIn("hooks.PreCompact=[", joined)
+            self.assertIn("pirten-budget-hook.mjs", joined)
+            self.assertEqual(command[-1].startswith("继续第") or command[-1].startswith("请先阅读"), True)
+
+
 class HandoffPromptTests(unittest.TestCase):
     def handoff(self, text):
         folder = tempfile.TemporaryDirectory()
@@ -376,7 +393,8 @@ class HandoffPromptTests(unittest.TestCase):
         path = self.handoff("# 支付双后端对照 · 01～23 已合入，下一版 24 交班前查在途款\n\n## 1. 当前总目标\n目标 已完成 验证 下一步 约束\n")
         prompt = runner["resume_prompt"](path)
         self.assertEqual(prompt, "继续第 24 版迭代（交班前查在途款）：" + runner["CONTINUE"])
-        for phrase in ("MISSION.md", "不要停在阶段成果", "250K", "下一场开场白", "新开一个会话", "继续执行", "仅执行原任务授权范围内的工作"):
+        for phrase in ("MISSION.md", "不要停在阶段成果", "上下文预算预警", "上下文预算硬限", "下一场开场白",
+                       "新开一个会话", "继续执行", "仅执行原任务授权范围内的工作"):
             self.assertIn(phrase, prompt)
 
     def test_opening_prefers_next_iteration_over_completed_one(self):

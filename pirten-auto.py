@@ -28,9 +28,9 @@ CONTINUE = (
     "核对当前代码与进度后，从「下一步」继续完成剩余任务。"
     "一版或一个子任务完成、交接清单写完都不代表整体完成；只要项目整体目标（见 MISSION.md，如有）尚未达成、用户未暂停且没有授权内无法解决的阻塞，"
     "就按顺序继续推进下一项授权工作，不要停在阶段成果。"
-    "上下文预算比轮数更紧：你看不到确切的 token 数，而读大文件或长命令输出会让上下文每轮涨数千到上万 tokens——这类含大文件读取的迭代会话实测 40 轮就超过 200K、55 轮直接撞上 250K 硬上限被中断。"
-    "所以请自己数你已发出的模型回复轮次（只带工具调用的也算一轮）：到第 25 轮就应开始收尾，最迟到第 30 轮必须停止开新工作，先按 AGENTS.md 的交接规则写好 HANDOFF.md 并用最后一条消息收尾。"
-    "78～80 轮 / 180K～200K tokens 是官方上限提示，不是要等到的目标；上下文增长快时以上面的轮数为准。"
+    "上下文预算由 hook 按真实的 token 用量监控：达到阈值时会在你的工具结果里注入「上下文预算预警」，再往上会变成「上下文预算硬限」（普通工具调用被拦截，只放行写 HANDOFF.md）。"
+    "收到任何一条就立刻停止新工作，按 AGENTS.md 的交接规则写好 HANDOFF.md 并用最后一条消息收尾；不要等轮数，也不用自己估 token 数。"
+    "Pirten 官方的 78～80 轮 / 180K～200K tokens 只是参考提示，以 hook 的 token 提醒为准。"
     "交接时在 HANDOFF.md 第四节第一条指令之前单独写一行「下一场开场白：…」（写明下一版的迭代编号或要处理的具体模块，"
     "说明这是已授权的持续任务、按 MISSION.md 继续推进且不要停在阶段成果），收尾消息中也附上这一行，并提示新开一个会话阅读 HANDOFF.md 继续执行。"
     "仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
@@ -315,18 +315,36 @@ def pump_stdout(process, events, stop):
         events.put(None)
 
 
+def budget_hook_args():
+    hook = Path(__file__).with_name("pirten-budget-hook.mjs")
+    if not hook.is_file():
+        return []
+    script = str(hook.resolve()).replace("\\", "/")
+    entry = "{type=\"command\",command='node \"" + script + "\"',timeout=15}"
+    return [
+        "-c", "hooks.PreToolUse=[{matcher=\"*\",hooks=[" + entry + "]}]",
+        "-c", "hooks.Stop=[{hooks=[" + entry + "]}]",
+        "-c", "hooks.PreCompact=[{hooks=[" + entry + "]}]",
+    ]
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
     elif provider == "openai" and isinstance(model, str) and model.startswith("pirten/"):
         provider = "magpie"
-    command = [binary, "exec", "--cd", str(project), "--sandbox", "danger-full-access",
-               "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
-               "--model", model, "--json"]
+    hooks = budget_hook_args()
+    command = [binary, "exec"]
+    if hooks:
+        command.append("--dangerously-bypass-hook-trust")
+    command += ["--cd", str(project), "--sandbox", "danger-full-access",
+                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
+                "--model", model, "--json"]
     for directory in extra_dirs or ():
         command.extend(["--add-dir", directory])
     if effort:
         command.extend(["--effort", effort])
+    command.extend(hooks)
     command.append(prompt)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,

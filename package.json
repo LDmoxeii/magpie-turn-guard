@@ -12,6 +12,7 @@
     "page/icon.svg",
     "ctl.sh",
     "pirten-auto.py",
+    "pirten-budget-hook.mjs",
     "server.js",
     "manual.html",
     "LICENSE",

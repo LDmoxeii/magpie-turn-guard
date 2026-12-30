@@ -1,0 +1,114 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { handle, lastInputTokens, stageFor, stateFile, thresholds } from "./pirten-budget-hook.mjs";
+
+function workspace(t) {
+  const dir = mkdtempSync(join(tmpdir(), "pirten-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function transcript(dir, tokens, extraLines = []) {
+  const file = join(dir, "rollout-test.jsonl");
+  const lines = [
+    JSON.stringify({ timestamp: "2026-12-30T00:00:00Z", type: "session_meta", payload: {} }),
+    ...extraLines,
+    JSON.stringify({ timestamp: "2026-12-30T00:00:02Z", type: "event_msg",
+      payload: { type: "token_count", info: { last_token_usage: { input_tokens: tokens } } } }),
+  ];
+  writeFileSync(file, `${lines.join("\n")}\n`);
+  return file;
+}
+
+function envFor(dir, overrides = {}) {
+  return { PIRTEN_BUDGET_STATE_DIR: join(dir, "state"), ...overrides };
+}
+
+test("lastInputTokens reads the latest token_count and falls back to token_usage_record", (t) => {
+  const dir = workspace(t);
+  const file = transcript(dir, 152606);
+  assert.equal(lastInputTokens(file), 152606);
+
+  const usageOnly = join(dir, "usage-only.jsonl");
+  writeFileSync(usageOnly, `${JSON.stringify({ type: "token_usage_record", payload: { usage: { input_tokens: 98765 } } })}\n`);
+  assert.equal(lastInputTokens(usageOnly), 98765);
+  assert.equal(lastInputTokens(join(dir, "missing.jsonl")), null);
+});
+
+test("thresholds can be overridden and stay ordered", () => {
+  assert.deepEqual(thresholds({}), { warn: 150000, force: 190000, repeat: 15000 });
+  assert.deepEqual(thresholds({ PIRTEN_BUDGET_WARN_TOKENS: "100000", PIRTEN_BUDGET_FORCE_TOKENS: "120000" }),
+    { warn: 100000, force: 120000, repeat: 15000 });
+  assert.equal(stageFor(110000, { PIRTEN_BUDGET_WARN_TOKENS: "100000", PIRTEN_BUDGET_FORCE_TOKENS: "120000" }), "warn");
+  assert.equal(stageFor(99000, { PIRTEN_BUDGET_WARN_TOKENS: "100000" }), "normal");
+  assert.equal(stageFor(190000, {}), "force");
+});
+
+test("normal sessions get no hook output but record their tokens", (t) => {
+  const dir = workspace(t);
+  const env = envFor(dir);
+  const file = transcript(dir, 42000);
+  const output = handle({ session_id: "s-normal", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "git status" } }, env);
+  assert.equal(output, undefined);
+  const state = JSON.parse(readFileSync(stateFile("s-normal", env), "utf8"));
+  assert.equal(state.tokens, 42000);
+  assert.equal(state.stage, "normal");
+});
+
+test("warn stage injects additionalContext once and repeats after the step", (t) => {
+  const dir = workspace(t);
+  const env = envFor(dir);
+  let file = transcript(dir, 155000);
+  const first = handle({ session_id: "s-warn", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env);
+  assert.equal(first.hookSpecificOutput.hookEventName, "PreToolUse");
+  assert.match(first.hookSpecificOutput.additionalContext, /155000/);
+  assert.match(first.hookSpecificOutput.additionalContext, /HANDOFF\.md/);
+  assert.equal(handle({ session_id: "s-warn", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env), undefined);
+
+  file = transcript(dir, 170000);
+  const later = handle({ session_id: "s-warn", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env);
+  assert.match(later.hookSpecificOutput.additionalContext, /170000/);
+});
+
+test("force stage denies ordinary tools but lets HANDOFF.md work through", (t) => {
+  const dir = workspace(t);
+  const env = envFor(dir);
+  const file = transcript(dir, 195000);
+  const denied = handle({ session_id: "s-force", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "dotnet test" } }, env);
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /195000/);
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /HANDOFF\.md/);
+
+  const allowed = handle({ session_id: "s-force", hook_event_name: "PreToolUse", transcript_path: file,
+    tool_input: { command: "const patch = \"*** Begin Patch\\n*** Update File: ../payment-reference-evolution/HANDOFF.md\\n...\"; await tools.apply_patch(patch)" } }, env);
+  assert.equal(allowed, undefined);
+});
+
+test("Stop blocks a premature finish and accepts a HANDOFF.md closing message", (t) => {
+  const dir = workspace(t);
+  const env = envFor(dir);
+  const file = transcript(dir, 160000);
+  const blocked = handle({ session_id: "s-stop", hook_event_name: "Stop", transcript_path: file, stop_hook_active: false,
+    last_assistant_message: "都做完了，没有更多工作。" }, env);
+  assert.equal(blocked.decision, "block");
+  assert.match(blocked.reason, /HANDOFF\.md/);
+
+  const accepted = handle({ session_id: "s-stop", hook_event_name: "Stop", transcript_path: file, stop_hook_active: false,
+    last_assistant_message: "已写好 HANDOFF.md。下一场开场白：继续第 26 版。请新开会话阅读 HANDOFF.md 继续执行。" }, env);
+  assert.equal(accepted, undefined);
+
+  const alreadyBlocked = handle({ session_id: "s-stop", hook_event_name: "Stop", transcript_path: file, stop_hook_active: true,
+    last_assistant_message: "都做完了。" }, env);
+  assert.equal(alreadyBlocked, undefined);
+});
+
+test("PreCompact refuses automatic compaction", (t) => {
+  const dir = workspace(t);
+  const env = envFor(dir);
+  const file = transcript(dir, 160000);
+  const output = handle({ session_id: "s-compact", hook_event_name: "PreCompact", transcript_path: file }, env);
+  assert.equal(output.continue, false);
+});
