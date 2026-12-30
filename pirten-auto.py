@@ -182,8 +182,9 @@ def completed_session(path, project, modified):
                 active = None
                 message = data.get("last_agent_message") or ""
                 if (context_ready and model and started <= modified <= timestamp(record)
-                        and "HANDOFF.md" in message and "新开" in message
-                        and "交接点" in message and "继续执行" in message):
+                        and "HANDOFF.md" in message
+                        and ("持续任务：HANDOFF" in message
+                             or ("新开" in message and "交接点" in message and "继续执行" in message))):
                     result = (provider, model, effort)
         return result
 

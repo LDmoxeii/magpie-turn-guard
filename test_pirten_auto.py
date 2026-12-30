@@ -270,3 +270,23 @@ class HandoffPromptTests(unittest.TestCase):
             runner['launch']('codex', str(path.parent), 'magpie', 'pirten/model', managed=True)
             command = spawn.call_args.args[0]
             self.assertEqual(command[-1], '继续第 24 版迭代（在途款）：' + runner['CONTINUE'])
+
+    def test_completed_session_accepts_handoff_status_marker(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        directory = folder.name
+        project = Path(directory)
+        path = project / 'rollout.jsonl'
+        records = []
+
+        def add(kind, **payload):
+            records.append(json.dumps(dict(type=kind, payload=payload,
+                                           timestamp=f"1970-01-01T00:00:0{len(records)}Z")))
+
+        add("session_meta", cwd=directory, source="vscode", model_provider="magpie")
+        add("event_msg", type="task_started", turn_id="t1")
+        add("turn_context", cwd=directory, model="pirten/gpt-6.3-astra", effort="xhigh", turn_id="t1")
+        add("event_msg", type="task_complete", turn_id="t1",
+            last_agent_message="已更新 HANDOFF.md。\n持续任务：HANDOFF｜第 24 版已验收，下一版为 25")
+        path.write_text("\n".join(records) + "\n", encoding="utf-8")
+        self.assertEqual(runner["completed_session"](path, project, 2.5), ("magpie", "pirten/gpt-6.3-astra", "xhigh"))
