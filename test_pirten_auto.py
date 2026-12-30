@@ -146,3 +146,26 @@ class CodeyRouterTests(unittest.TestCase):
             own = project / "HANDOFF.md"
             own.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
             self.assertEqual(runner["handoff_target"](project, home / "sessions"), own)
+
+class CodeyWorkspaceTests(unittest.TestCase):
+    def test_workspace_roots_lists_other_existing_roots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "product"
+            other = Path(directory) / "evolution"
+            project.mkdir()
+            other.mkdir()
+            path = project / "rollout.jsonl"
+            path.write_text(json.dumps({"type": "session_meta", "payload": {
+                "cwd": str(project), "runtime_workspace_roots": [str(project), str(other), str(project / "missing")]}}) + "\n")
+            self.assertEqual(runner["workspace_roots"](path, project), [str(other)])
+
+    def test_launch_adds_writable_roots_and_prompt(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True,
+                             extra_dirs=["C:/other"], prompt="continue here")
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index("--add-dir") + 1], "C:/other")
+            self.assertEqual(command[-1], "continue here")

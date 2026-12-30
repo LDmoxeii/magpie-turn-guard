@@ -19,6 +19,7 @@ else:
 
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+PROMPT_ELSEWHERE = "请先阅读 HANDOFF.md（位置见项目 AGENTS.md），核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
 
 
 def use_utf8_stdio():
@@ -131,15 +132,17 @@ def show_thread(thread_id):
         print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
 
 
-def launch(binary, project, provider, model, effort=None, managed=False, show=False):
+def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
+    for directory in extra_dirs or ():
+        command.extend(["--add-dir", directory])
     if effort:
         command.extend(["--effort", effort])
-    command.append(PROMPT)
+    command.append(prompt)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                           encoding="utf-8", errors="replace",
@@ -213,6 +216,19 @@ def handoff_target(project, sessions):
     return target
 
 
+def workspace_roots(path, project):
+    try:
+        with path.open("rb") as stream:
+            meta = json.loads(stream.readline()).get("payload") or {}
+    except (OSError, ValueError):
+        return []
+    roots = meta.get("runtime_workspace_roots")
+    if not isinstance(roots, list):
+        return []
+    return [root for root in roots
+            if isinstance(root, str) and root != str(project) and Path(root).is_dir()]
+
+
 def watch(project, home, binary, managed=False, desktop=False, show=False):
     if managed:
         watch_stdin()
@@ -269,7 +285,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                         continue
                     candidate = completed_session(path, project, modified)
                     if candidate:
-                        candidates.append(candidate)
+                        candidates.append((candidate, path))
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     continue
             if len(candidates) > 1:
@@ -290,10 +306,12 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             lock.write(digest)
             lock.flush()
             os.fsync(lock.fileno())
+            candidate, source = candidates[0]
+            prompt = PROMPT if target == project / "HANDOFF.md" else PROMPT_ELSEWHERE
             if desktop:
                 previous = current
                 try:
-                    open_desktop(project, candidates[0][1])
+                    open_desktop(project, candidate[1])
                 except (OSError, subprocess.SubprocessError):
                     print("无法打开 Codex 桌面，请在项目中新建对话并发送「阅读 HANDOFF.md 继续执行」。", flush=True)
                     if not managed:
@@ -302,10 +320,12 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     return
                 continue
             if not managed:
-                return launch(binary, project, *candidates[0], show=show)
+                return launch(binary, project, *candidate, show=show,
+                              extra_dirs=workspace_roots(source, project), prompt=prompt)
             previous = current
             try:
-                launch(binary, project, *candidates[0], managed=True, show=show)
+                launch(binary, project, *candidate, managed=True, show=show,
+                       extra_dirs=workspace_roots(source, project), prompt=prompt)
                 print('续跑结束，继续等待新交接。')
             except (SystemExit, OSError):
                 print('续跑失败，请在 Codex 检查会话。')
