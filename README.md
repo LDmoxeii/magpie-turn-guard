@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 按 token 压缩（如 OpenMinds） | Responses 请求的预估上下文超过 26 万 token | 每批折叠约 5 万 token 的早期历史，按需重复 |
 | 按轮数压缩（如百轮上限中转站） | 模型回复超过 85 轮 | 可选锚点摘要或轻量交接，默认分别保留至少 30 或 12 轮 |
-| Pirten 合规保护（仅 `pirten`） | 选中 `pirten` 且启用 Pirten 保护 | 不折叠历史、不改写会话 ID/请求头、不注入提醒；含 `compaction` 项原样透传；默认开启敏感凭据与误复制 `pirten_ref:` 脱敏及可选 65,535 最大输出，长任务配合官方 `HANDOFF.md` 78~80 轮交接 |
+| Pirten 合规保护 | 模型名以 `pirten/` 开头且启用 Pirten 保护 | 不折叠历史、不改写会话 ID/请求头、不注入提醒；含 `compaction` 项原样透传；默认开启敏感凭据与误复制 `pirten_ref:` 脱敏及可选 65,535 最大输出，长任务配合官方 `HANDOFF.md` 78~80 轮交接 |
 
 在「按 token 压缩」或「按轮数压缩」中点击供应商即可选中或切换策略；`pirten` 固定位于「Pirten 合规保护」卡片，不参与历史折叠。再点已选标签可取消选择。手填的供应商 ID 也会自动同步到对应卡片中。
 
@@ -17,7 +17,7 @@
 - 点选供应商或切换策略后自动保存，连续操作会合并写入。看到「已自动保存」后，下一个请求就会使用新配置。
 - 按供应商 ID 匹配时可留空域名。插件会同步已知域名或名称、ID 中可识别的域名。Magpie 未提供的自定义上游地址仍需手动填写。
 - 暂停任一策略会保留供应商选择。总开关和日志设置由三套保护共用；Pirten 携带 Responses `compaction` 项时为保护服务端 vault 引用而原样透传。
-- `providers` 和 `hostPatterns` 决定生效范围。`pirten` 固定走 Pirten 合规保护，`tokenProviders` 指定按 token 压缩的 ID（默认 `["openminds"]`），其余匹配供应商按轮数压缩。域名匹配独立生效，取消 ID 后如需完全停用，请检查是否仍有域名命中。
+- `providers` 和 `hostPatterns` 决定生效范围。模型名以 `pirten/` 开头的请求固定走 Pirten 合规保护（按模型前缀识别，不再要求 Magpie 的 provider id 必须叫 `pirten`），`tokenProviders` 指定按 token 压缩的 ID（默认 `["openminds"]`），其余匹配供应商按轮数压缩。域名匹配独立生效，取消 ID 后如需完全停用，请检查是否仍有域名命中。
 
 > 离线图文版完整手册请直接用浏览器打开同目录下的 [`manual.html`](./manual.html)。
 
@@ -50,7 +50,7 @@
 
 每个目录独立监听自己的 `HANDOFF.md`（若项目本身没有 `HANDOFF.md`，但该项目的 Codex 会话把另一个目录也列为工作区根，如双仓项目，则使用那个目录里的 `HANDOFF.md`），续跑使用该项目原有的模型和工作目录。重复路径和指向同一目录的符号链接只启动一个监听器。旧版单路径配置可直接沿用。不同项目可并行续跑，仍受 Pirten 账号并发限制。同一目录的多个会话共用一个交接文件，请避免同时交接。
 
-首次使用时，在「百轮守护」打开总开关和 Pirten 保护，选中 `pirten`，填入一个或多个可信 Git 项目根目录的绝对路径，每行一个，勾选「启用 Pirten 交接监听」。等待自动保存，在 `magpie log` 确认「已开始监听 Pirten 交接」。需要本机 Windows、macOS 或 Linux（桌面交接仍仅 macOS）、Python 3.9+ 和 Codex CLI。保持 Magpie 插件宿主运行即可。Windows 下写入项目交接规则需要 PATH 中有 `bash`（如 Git for Windows），没有时跳过该步，不影响监听和续跑。
+首次使用时，在「百轮守护」打开总开关和 Pirten 保护，填入一个或多个可信 Git 项目根目录的绝对路径，每行一个，勾选「启用 Pirten 交接监听」。等待自动保存，在 `magpie log` 确认「已开始监听 Pirten 交接」。需要本机 Windows、macOS 或 Linux（桌面交接仍仅 macOS）、Python 3.9+ 和 Codex CLI。保持 Magpie 插件宿主运行即可。Windows 下写入项目交接规则需要 PATH 中有 `bash`（如 Git for Windows），没有时跳过该步，不影响监听和续跑。
 
 - 仅在原会话使用直连供应商 ID `pirten`、Magpie 明确的 `pirten/模型名`，或 Codey 桌面线路的 `route-<线路>/pirten/<模型>` 时使用（续跑改用 `magpie` 供应商直连 `pirten/<模型>`）。聚合路由和其他别名无法确认目标，监听器会跳过。请在同一 Codex 配置环境运行。
 - 助手按规则写入包含目标、已完成、验证、下一步、约束的五节 `HANDOFF.md`，并以规则中的交接提示正常结束。`HANDOFF.md` 不在项目根（如双仓项目在另一工作区根）时，续跑提示会改为「请先阅读 HANDOFF.md（位置见项目 AGENTS.md）」。监听器检查启动后的文件变更和当前项目的本地 Codex 会话记录。旧文件、中断、普通完成均不会启动续跑。请避免同一项目同时进行多个交接。
@@ -116,8 +116,8 @@ magpie plugin add ./magpie-turn-guard
 本仓库的 `codey` 分支是本地自维护版本（fork 自 `q80480305/magpie-turn-guard`），不再等待上游合并；上游有更新时再 `git fetch upstream` 按需借鉴。
 
 - 安装 spec：`github:LDmoxeii/magpie-turn-guard#codey`（`magpie plugin update` 会跟这个分支）。
-- 自动续跑的 token 预算改由 `pirten-budget-hook.mjs` 按会话 transcript 里最近一条真实 `input_tokens`（`token_usage_record` / `token_count`）判断，不再按轮数估算：
-  - 默认 `warn=185000`、`force=220000`、`repeat=15000`；可用环境变量 `PIRTEN_BUDGET_WARN_TOKENS`、`PIRTEN_BUDGET_FORCE_TOKENS`、`PIRTEN_BUDGET_REPEAT_TOKENS` 覆盖；状态目录默认 `%LOCALAPPDATA%\Pirten\codex-auto-budget`（`PIRTEN_BUDGET_STATE_DIR` 可改）。
+- 自动续跑的预算提示由 `pirten-budget-hook.mjs` 读会话 transcript 判断：token 取最近一条真实 `input_tokens`（`token_usage_record` / `token_count`），轮次按 `event_msg` 的 `token_count` 条数统计（与 Pirten 单会话 100 轮计数一致）：
+  - 默认 token `warn=185000`、`force=220000`、`repeat=15000`；轮次 `warnTurns=80`、`forceTurns=92`、`repeatTurns=10`；可用环境变量 `PIRTEN_BUDGET_WARN_TOKENS`、`PIRTEN_BUDGET_FORCE_TOKENS`、`PIRTEN_BUDGET_REPEAT_TOKENS`、`PIRTEN_BUDGET_WARN_TURNS`、`PIRTEN_BUDGET_FORCE_TURNS`、`PIRTEN_BUDGET_REPEAT_TURNS` 覆盖；状态目录默认 `%LOCALAPPDATA%\Pirten\codex-auto-budget`（`PIRTEN_BUDGET_STATE_DIR` 可改）。
   - 预警和硬限通过 `PreToolUse` / `PostToolUse` 的 `additionalContext` 注入；到硬限时只放行要写 `HANDOFF.md` 的工具调用；没写交接就停会被 `Stop` 拦下；`PreCompact` 拒绝自动压缩。
   - `pirten-auto.py` 通过 `-c hooks.*=` 把这三段 hook 传给 `codex exec`，并附 `--dangerously-bypass-hook-trust`。
   - 单元测试：`node --test pirten-budget-hook.test.mjs`。

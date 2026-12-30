@@ -199,6 +199,11 @@ function matchesProvider(ctx, opts) {
   return false
 }
 
+// Pirten 合规保护按模型名前缀（pirten/…）识别，不再要求 Magpie 的 provider id 必须叫 pirten。
+function isPirtenModel(body) {
+  return Boolean(body) && typeof body.model === "string" && /^pirten\//i.test(body.model)
+}
+
 function isResponsesModelItem(it) {
   if (!it || typeof it !== "object") return false
   if (RESPONSES_MODEL_TYPES.has(it.type)) return true
@@ -1080,7 +1085,7 @@ export function onRequest(body, ctx) {
   if (!body || typeof body.model !== "string" || !/^pirten\//i.test(body.model) ||
       !ctx || typeof ctx.reject !== "function" || /\/compact\/?$/.test(ctx.path || "")) return
   const opts = resolveOptions(ctx.options)
-  if (!opts.pirtenGuardEnabled || !matchesProvider({ provider: { id: "pirten" } }, opts)) return
+  if (!opts.enabled || !opts.pirtenGuardEnabled) return
   let advisory = ""
   for (const field of ["input", "messages", "instructions", "system"]) {
     if (!body[field]) continue
@@ -1134,14 +1139,16 @@ export function onProvider(body, ctx) {
   if (!body || typeof body !== "object") return undefined
   if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined
   const opts = resolveOptions(ctx ? ctx.options : undefined)
-  if (!matchesProvider(ctx, opts)) return undefined
+  if (!opts.enabled) return undefined
+  const pirtenModel = isPirtenModel(body)
+  if (!matchesProvider(ctx, opts) && !pirtenModel) return undefined
 
   const protocol = ctx && ctx.protocol ? ctx.protocol : ""
   const providerId = ctx && ctx.provider && typeof ctx.provider.id === "string"
     ? ctx.provider.id.trim().toLowerCase()
     : ""
 
-  if (providerId === "pirten") {
+  if (providerId === "pirten" || pirtenModel) {
     if (!opts.pirtenGuardEnabled) return undefined
     if (
       (protocol === "responses" || Array.isArray(body.input)) &&

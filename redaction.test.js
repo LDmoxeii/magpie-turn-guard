@@ -14,8 +14,13 @@ test("Pirten preflight rejects restricted tool outputs without altering or discl
     for (const model of ["openminds/model", "omniai/model", "model"]) {
       assert.equal(onRequest({ ...request, model }, context), undefined)
     }
-    for (const overrides of [{ enabled: false }, { pirtenGuardEnabled: false }, { providers: [] }]) {
+    for (const overrides of [{ enabled: false }, { pirtenGuardEnabled: false }]) {
       assert.equal(onRequest(request, { ...context, options: { ...context.options, ...overrides } }), undefined)
+    }
+    // The preflight follows the pirten/ model prefix instead of the provider list.
+    for (const providers of [[], ["renamed-provider"]]) {
+      const unprefixed = onRequest(request, { ...context, options: { ...context.options, providers } })
+      assert.equal(unprefixed.status, 403)
     }
   }
 })

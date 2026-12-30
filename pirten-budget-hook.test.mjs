@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handle, lastInputTokens, stageFor, stateFile, thresholds } from "./pirten-budget-hook.mjs";
+import { handle, lastInputTokens, stageFor, stateFile, thresholds, transcriptTurns } from "./pirten-budget-hook.mjs";
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), "pirten-budget-"));
@@ -39,13 +39,49 @@ test("lastInputTokens reads the latest token_count and falls back to token_usage
 });
 
 test("thresholds can be overridden and stay ordered", () => {
-  assert.deepEqual(thresholds({}), { warn: 185000, force: 220000, repeat: 15000 });
+  assert.deepEqual(thresholds({}), { warn: 185000, force: 220000, repeat: 15000,
+    warnTurns: 80, forceTurns: 92, repeatTurns: 10 });
   assert.deepEqual(thresholds({ PIRTEN_BUDGET_WARN_TOKENS: "100000", PIRTEN_BUDGET_FORCE_TOKENS: "120000" }),
-    { warn: 100000, force: 120000, repeat: 15000 });
+    { warn: 100000, force: 120000, repeat: 15000, warnTurns: 80, forceTurns: 92, repeatTurns: 10 });
   assert.equal(stageFor(110000, { PIRTEN_BUDGET_WARN_TOKENS: "100000", PIRTEN_BUDGET_FORCE_TOKENS: "120000" }), "warn");
   assert.equal(stageFor(99000, { PIRTEN_BUDGET_WARN_TOKENS: "100000" }), "normal");
   assert.equal(stageFor(185000, {}), "warn");
   assert.equal(stageFor(220000, {}), "force");
+});
+
+test("turn count from token_count events warns before the 100-turn cap even when tokens are low", (t) => {
+  const dir = workspace(t);
+  const env = envFor(dir);
+  const file = join(dir, "turns.jsonl");
+  const write = (count, tokens) => {
+    const lines = [JSON.stringify({ type: "session_meta", payload: {} })];
+    for (let index = 0; index < count; index += 1) {
+      lines.push(JSON.stringify({ type: "event_msg",
+        payload: { type: "token_count", info: { last_token_usage: { input_tokens: tokens } } } }));
+    }
+    writeFileSync(file, `${lines.join("\n")}\n`);
+  };
+
+  write(79, 120000);
+  assert.equal(transcriptTurns(file), 79);
+  assert.equal(stageFor(120000, {}, 79), "normal");
+
+  write(80, 120000);
+  assert.equal(stageFor(120000, {}, 80), "warn");
+  const warned = handle({ session_id: "s-turns", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env);
+  assert.match(warned.hookSpecificOutput.additionalContext, /80 轮/);
+  assert.match(warned.hookSpecificOutput.additionalContext, /120000/);
+  assert.equal(handle({ session_id: "s-turns", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "ls" } }, env), undefined);
+
+  write(92, 120000);
+  assert.equal(transcriptTurns(file), 92);
+  assert.equal(stageFor(120000, {}, 92), "force");
+  const denied = handle({ session_id: "s-turns", hook_event_name: "PreToolUse", transcript_path: file, tool_input: { command: "dotnet test" } }, env);
+  assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /92 轮/);
+  const allowed = handle({ session_id: "s-turns", hook_event_name: "PreToolUse", transcript_path: file,
+    tool_input: { command: "apply_patch HANDOFF.md" } }, env);
+  assert.equal(allowed, undefined);
 });
 
 test("normal sessions get no hook output but record their tokens", (t) => {

@@ -8,7 +8,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const LIMIT_TOKENS = 250_000;
-const DEFAULTS = Object.freeze({ warn: 185_000, force: 220_000, repeat: 15_000 });
+export const LIMIT_TURNS = 100;
+const DEFAULTS = Object.freeze({
+  warn: 185_000, force: 220_000, repeat: 15_000,
+  warnTurns: 80, forceTurns: 92, repeatTurns: 10,
+});
 const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 
 function positiveInt(raw, fallback) {
@@ -20,7 +24,10 @@ export function thresholds(env = process.env) {
   const warn = positiveInt(env.PIRTEN_BUDGET_WARN_TOKENS, DEFAULTS.warn);
   const force = Math.max(positiveInt(env.PIRTEN_BUDGET_FORCE_TOKENS, DEFAULTS.force), warn + 1);
   const repeat = positiveInt(env.PIRTEN_BUDGET_REPEAT_TOKENS, DEFAULTS.repeat);
-  return { warn, force, repeat };
+  const warnTurns = positiveInt(env.PIRTEN_BUDGET_WARN_TURNS, DEFAULTS.warnTurns);
+  const forceTurns = Math.max(positiveInt(env.PIRTEN_BUDGET_FORCE_TURNS, DEFAULTS.forceTurns), warnTurns + 1);
+  const repeatTurns = positiveInt(env.PIRTEN_BUDGET_REPEAT_TURNS, DEFAULTS.repeatTurns);
+  return { warn, force, repeat, warnTurns, forceTurns, repeatTurns };
 }
 
 // Latest model input size for the session: token_usage_record (written as the response lands) or
@@ -63,10 +70,34 @@ export function lastInputTokens(transcriptPath) {
   return null;
 }
 
-export function stageFor(tokens, env = process.env) {
-  const { warn, force } = thresholds(env);
-  if (tokens >= force) return "force";
-  if (tokens >= warn) return "warn";
+// Model responses so far. Pirten counts one 轮 per model response and rejects the 100th call,
+// and the rollout writes exactly one event_msg/token_count per model response.
+export function transcriptTurns(transcriptPath) {
+  if (!transcriptPath) return null;
+  let text;
+  try {
+    text = readFileSync(transcriptPath, "utf8");
+  } catch {
+    return null;
+  }
+  let turns = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes('"token_count"')) continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (record.type === "event_msg" && record.payload?.type === "token_count") turns += 1;
+  }
+  return turns;
+}
+
+export function stageFor(tokens, env = process.env, turns = null) {
+  const { warn, force, warnTurns, forceTurns } = thresholds(env);
+  if (tokens >= force || (Number.isSafeInteger(turns) && turns >= forceTurns)) return "force";
+  if (tokens >= warn || (Number.isSafeInteger(turns) && turns >= warnTurns)) return "warn";
   return "normal";
 }
 
@@ -91,14 +122,18 @@ function writeState(file, state) {
   renameSync(temporary, file);
 }
 
-export function warnMessage(tokens) {
-  return `【上下文预算预警】本会话模型输入已 ${tokens} tokens（Pirten 硬上限 ${LIMIT_TOKENS}，只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)}）。`
+function turnSuffix(turns) {
+  return Number.isSafeInteger(turns) ? `；模型回复已 ${turns} 轮（Pirten ${LIMIT_TURNS} 轮上限）` : "";
+}
+
+export function warnMessage(tokens, turns = null) {
+  return `【上下文预算预警】本会话模型输入已 ${tokens} tokens（Pirten 硬上限 ${LIMIT_TOKENS}，只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)}）${turnSuffix(turns)}。`
     + "请开始收尾：完成当前这一步后不要再开新工作或读大文件；按 AGENTS.md 写好 HANDOFF.md 五节（§4 第一条指令前单独一行「下一场开场白：…」），"
     + "收尾消息也附上这一行并提示新开会话阅读 HANDOFF.md 继续执行，写完即停。";
 }
 
-export function forceMessage(tokens) {
-  return `【上下文预算硬限】本会话模型输入已 ${tokens} tokens，距 Pirten ${LIMIT_TOKENS} 上限只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)} tokens。`
+export function forceMessage(tokens, turns = null) {
+  return `【上下文预算硬限】本会话模型输入已 ${tokens} tokens，距 Pirten ${LIMIT_TOKENS} 上限只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)} tokens${turnSuffix(turns)}。`
     + "现在不能再做普通工作：只能用 apply_patch 一次性更新 HANDOFF.md（五节齐全，「下一场开场白：…」行放在 §4 第一条指令前），"
     + "然后用一条简短的最终消息收尾并附上该行。";
 }
@@ -116,17 +151,26 @@ export function handoffMessage(message) {
   return /\bHANDOFF\.md\b/i.test(text) || /^持续任务[：:]\s*(?:COMPLETED|BLOCKED|PAUSED)\b/m.test(text);
 }
 
-function shouldWarn(state, tokens, repeat) {
+function shouldWarn(state, tokens, turns, thr) {
   if (!Number.isSafeInteger(state.warnedAt) || state.warnedAt > tokens) return true;
-  return tokens - state.warnedAt >= repeat;
+  if (tokens - state.warnedAt >= thr.repeat) return true;
+  if (!Number.isSafeInteger(turns)) return false;
+  if (!Number.isSafeInteger(state.warnedTurnsAt) || state.warnedTurnsAt > turns) return true;
+  return turns - state.warnedTurnsAt >= thr.repeatTurns;
+}
+
+function markWarned(state, tokens, turns) {
+  state.warnedAt = tokens;
+  if (Number.isSafeInteger(turns)) state.warnedTurnsAt = turns;
 }
 
 // Returns the hook stdout JSON object for one hook event, or undefined when nothing should be said.
 export function handle(input, env = process.env) {
   const tokens = lastInputTokens(input?.transcript_path);
   if (tokens == null) return undefined;
-  const { repeat } = thresholds(env);
-  const stage = stageFor(tokens, env);
+  const turns = transcriptTurns(input?.transcript_path);
+  const thr = thresholds(env);
+  const stage = stageFor(tokens, env, turns);
   const event = input?.hook_event_name;
   const file = input?.session_id ? stateFile(input.session_id, env) : null;
   const state = file ? readState(file) : {};
@@ -139,27 +183,27 @@ export function handle(input, env = process.env) {
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
             permissionDecision: "deny",
-            permissionDecisionReason: forceMessage(tokens),
+            permissionDecisionReason: forceMessage(tokens, turns),
           },
         };
       }
-    } else if (stage === "warn" && shouldWarn(state, tokens, repeat)) {
-      state.warnedAt = tokens;
-      output = { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warnMessage(tokens) } };
+    } else if (stage === "warn" && shouldWarn(state, tokens, turns, thr)) {
+      markWarned(state, tokens, turns);
+      output = { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warnMessage(tokens, turns) } };
     }
   } else if (event === "PostToolUse") {
-    if (stage !== "normal" && shouldWarn(state, tokens, repeat)) {
-      state.warnedAt = tokens;
+    if (stage !== "normal" && shouldWarn(state, tokens, turns, thr)) {
+      markWarned(state, tokens, turns);
       output = {
         hookSpecificOutput: {
           hookEventName: "PostToolUse",
-          additionalContext: stage === "force" ? forceMessage(tokens) : warnMessage(tokens),
+          additionalContext: stage === "force" ? forceMessage(tokens, turns) : warnMessage(tokens, turns),
         },
       };
     }
   } else if (event === "Stop") {
     if (stage !== "normal" && !input.stop_hook_active && !handoffMessage(input.last_assistant_message)) {
-      output = { decision: "block", reason: stage === "force" ? forceMessage(tokens) : warnMessage(tokens) };
+      output = { decision: "block", reason: stage === "force" ? forceMessage(tokens, turns) : warnMessage(tokens, turns) };
     }
   } else if (event === "PreCompact") {
     output = {
@@ -171,6 +215,7 @@ export function handle(input, env = process.env) {
 
   if (file) {
     state.tokens = tokens;
+    if (Number.isSafeInteger(turns)) state.turns = turns;
     state.stage = stage;
     state.updatedAt = new Date().toISOString();
     writeState(file, state);

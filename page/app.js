@@ -301,13 +301,12 @@ function isProjectPath(path) {
 function syncAutoUI() {
   const field = document.getElementById("pirten-project")
   const toggle = document.getElementById("pirten-auto")
-  const selected = parseList(document.getElementById("providers-input").value).some(id => ["pirten", "*"].includes(id.toLowerCase()))
-  const active = selected && document.getElementById("pirten-guard-toggle").checked && document.getElementById("enabled-toggle").checked
+  const active = document.getElementById("pirten-guard-toggle").checked && document.getElementById("enabled-toggle").checked
   const paths = new Set(field.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean))
   const valid = paths.size > 0 && Array.from(paths).every(isProjectPath)
   toggle.disabled = !toggle.checked && (!valid || !active)
   field.disabled = toggle.checked
-  document.getElementById("pirten-auto-status").textContent = !active ? "请开启总开关和 Pirten 保护并选中 pirten。"
+  document.getElementById("pirten-auto-status").textContent = !active ? "请开启总开关和 Pirten 保护。"
     : !valid ? "请每行填写一个项目绝对路径，支持 Windows 盘符、UNC 路径及 macOS、Linux 路径。"
     : toggle.checked ? `已配置 ${paths.size} 个目录，实际启动结果见 magpie log。` : "需要 Python 3.9+ 和 Codex CLI。"
 }

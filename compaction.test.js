@@ -163,6 +163,36 @@ test("Non-Pirten providers keep turn-guard and token-guard folding unaffected", 
   assert.equal(tokenFolded.max_output_tokens, undefined)
 })
 
+test("Pirten protection follows the pirten/ model prefix instead of the provider id", () => {
+  const renamed = {
+    provider: { id: "renamed-pirten" },
+    protocol: "responses",
+    options: { providers: ["renamed-pirten"], logCompactions: false },
+  }
+  const body = { model: "pirten/gpt-6.3-astra", prompt_cache_key: "orig", input: history(92) }
+  const snapshot = structuredClone(body)
+  const result = onProvider(body, renamed)
+  assert.equal(result.max_output_tokens, 65535)
+  assert.equal(result.prompt_cache_key, "orig")
+  assert.equal(result.input, body.input)
+  assert.deepEqual(body, snapshot)
+
+  // Even when the provider list no longer names the provider, a pirten/ model stays protected.
+  const unlisted = { ...renamed, options: { ...renamed.options, providers: [] } }
+  const protectedBody = onProvider(body, unlisted)
+  assert.equal(protectedBody.max_output_tokens, 65535)
+  assert.equal(protectedBody.input, body.input)
+
+  // Other providers and non-pirten models still use the regular turn-guard folding path.
+  const turnCap = {
+    provider: { id: "turn-cap" },
+    protocol: "responses",
+    options: { providers: ["turn-cap"], maxTurns: 20, keepRecentTurns: 10, logCompactions: false },
+  }
+  const folded = onProvider({ model: "gpt-other", input: history(25) }, turnCap)
+  assert.ok(folded && folded.input.length < history(25).length)
+})
+
 test("Pirten sets the Responses output budget without modifying client input", () => {
   for (const limit of [undefined, 4096, 65535, 100000]) {
     const body = { input: turn, stream: true }

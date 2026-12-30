@@ -9,7 +9,7 @@ const watchers = new Map()
 function selectedProjects(options) {
   const selected = new Map()
   if (options?.pirtenAutoEnabled !== true || options.enabled === false || options.mode === 'paused' ||
-      options.pirtenGuardEnabled === false || !options.providers?.some(id => ['pirten', '*'].includes(id.trim().toLowerCase()))) return selected
+      options.pirtenGuardEnabled === false) return selected
   const paths = typeof options.pirtenAutoProject === 'string' ? options.pirtenAutoProject.split(/\r?\n/) : []
   paths.forEach((line, index) => {
     const path = line.trim()
