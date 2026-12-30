@@ -22,10 +22,19 @@ else:
 
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+CONTINUE = (
+    "这是已授权的持续任务，当前版本只是接续起点：请按项目 AGENTS.md 的接续流程阅读项目规则、MISSION.md（如有）与 HANDOFF.md，"
+    "核对当前代码与进度后，从「下一步」继续完成剩余任务。"
+    "一版或一个子任务完成、交接清单写完都不代表整体完成；只要项目整体目标（见 MISSION.md，如有）尚未达成、用户未暂停且没有授权内无法解决的阻塞，"
+    "就按顺序继续推进下一项授权工作，不要停在阶段成果。"
+    "接近 78～80 轮或 180K～200K tokens 时，按 AGENTS.md 的交接规则写好 HANDOFF.md，并在收尾消息中提示新开一个会话阅读 HANDOFF.md 继续执行。"
+    "仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+)
 
+NEXT_ITERATION = re.compile(r"下一?版\s*#?\s*(\d+)")
 ITERATION = re.compile(
     r"第\s*(\d+)\s*版"
-    r"|(?:下一?|本|当前)?版\s*#?\s*(\d+)"
+    r"|(?:本|当前)?版\s*#?\s*(\d+)"
     r"|迭代\s*#?\s*(\d+)"
     r"|iteration\s*#?\s*(\d+)"
     r"|^(\d+)\s*[·・:：\-—]",
@@ -43,7 +52,7 @@ def handoff_subject(text):
     if not heading:
         return None
     heading = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
-    match = ITERATION.search(heading)
+    match = NEXT_ITERATION.search(heading) or ITERATION.search(heading)
     if not match:
         return f"「{clip(heading)}」"
     number = next(group for group in match.groups() if group)
@@ -58,7 +67,7 @@ def resume_prompt(path, base=PROMPT):
         subject = handoff_subject(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return base
-    return f"继续{subject}：{base}" if subject else base
+    return f"继续{subject}：{CONTINUE}" if subject else base
 
 
 def use_utf8_stdio():
