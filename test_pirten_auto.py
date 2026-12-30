@@ -1,12 +1,20 @@
+import errno
+import os
+import subprocess
+import sys
 import json
 import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
+
+
+def setUpModule():
+    runner["use_utf8_stdio"]()
 
 
 class DesktopTests(unittest.TestCase):
@@ -55,3 +63,60 @@ class DesktopTests(unittest.TestCase):
         with patch("subprocess.run") as opener:
             runner["show_thread"]("new?prompt=unexpected")
             opener.assert_not_called()
+
+
+class WindowsCompatTests(unittest.TestCase):
+    def test_stdin_pipe_detects_host_shutdown(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, patch("sys.stdin", reader):
+            with os.fdopen(write_fd, "wb"):
+                disconnected = runner["watch_stdin"]()
+                self.assertFalse(disconnected(0))
+            self.assertTrue(disconnected(5))
+            self.assertTrue(disconnected(0))
+
+    def test_invalid_project_exits_with_stdin_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(__file__).with_name("pirten-auto.py")
+            env = dict(os.environ, CODEX_HOME=directory)
+            fake = Path(directory) / ("codex.exe" if os.name == "nt" else "codex")
+            fake.touch(mode=0o755)
+            env["PATH"] = directory
+            with subprocess.Popen([sys.executable, "-I", "-u", str(script), "--managed", directory],
+                                  env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as proc:
+                try:
+                    self.assertEqual(proc.wait(timeout=10), 1)
+                    self.assertIn("Git 项目", proc.stdout.read().decode("utf-8"))
+                    self.assertNotIn(b"Fatal Python error", proc.stderr.read())
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_lock_contention_and_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "lock"
+            with path.open("a+") as second:
+                with path.open("a+") as first:
+                    runner["lock_file"](first)
+                    with self.assertRaises(BlockingIOError):
+                        runner["lock_file"](second)
+                runner["lock_file"](second)
+
+    def test_io_error_is_not_lock_contention(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / "sessions").mkdir()
+            error = OSError(errno.EIO, "disk error")
+            with patch.dict(runner["watch"].__globals__, lock_file=Mock(side_effect=error)):
+                with self.assertRaises(OSError) as raised:
+                    runner["watch"](project, project, "codex")
+                self.assertEqual(raised.exception.errno, errno.EIO)
+
+    def test_launch_decodes_child_stdout_as_utf8(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
+            self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")

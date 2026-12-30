@@ -18,10 +18,22 @@ resolve_magpie() {
   fi
 }
 
+pirten_python() {
+  if [[ -n "${MAGPIE_PIRTEN_PYTHON:-}" ]]; then
+    printf '%s\n' "$MAGPIE_PIRTEN_PYTHON"
+  elif [[ "${OS:-}" == Windows_NT ]] && command -v python >/dev/null; then
+    command -v python
+  elif command -v python3 >/dev/null; then
+    command -v python3
+  else
+    command -v python
+  fi
+}
+
 case "${1:-status}" in
   pirten-auto)
     shift
-    exec python3 "$PLUGIN_DIR/pirten-auto.py" "$@"
+    exec "$(pirten_python)" "$PLUGIN_DIR/pirten-auto.py" "$@"
     ;;
   pack|pirten-handoff|help|-h|--help) ;;
   *) MAGPIE_BIN="$(resolve_magpie)" ;;
@@ -79,7 +91,7 @@ PY
 }
 
 run_pirten_handoff() {
-  python3 - "$@" <<'PY'
+  "$(pirten_python)" - "$@" <<'PY'
 import os, re, sys, tempfile
 
 args = sys.argv[1:]
