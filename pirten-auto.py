@@ -251,7 +251,20 @@ def stop_process(process):
 
 
 def pump_stdout(process, events, stop):
-    fd = process.stdout.fileno()
+    try:
+        fd = process.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        # Iterables (including test doubles) have no pipe handle; read them line by line.
+        try:
+            for line in process.stdout:
+                if stop.is_set():
+                    break
+                events.put(str(line).rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            events.put(None)
+        return
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     pending = ""
 
@@ -373,8 +386,9 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         finally:
             stop.set()
             reader.join(timeout=2.0)
-            if not reader.is_alive():
-                process.stdout.close()
+            close = getattr(process.stdout, "close", None)
+            if close and not reader.is_alive():
+                close()
             process.stdout = None
 
 
