@@ -141,7 +141,7 @@ class LaunchFailed(OSError):
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False):
-    command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
+    command = [binary, "exec", "--cd", str(project), "--sandbox", "danger-full-access",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
     if effort:
@@ -395,6 +395,28 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 return
 
 
+def codex_candidates():
+    candidates = [shutil.which("codex")]
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        runtime = Path(os.environ["LOCALAPPDATA"]) / "Codey" / "codex-runtime"
+        candidates += sorted(runtime.glob("*/codex.exe"), key=lambda path: path.stat().st_mtime, reverse=True)
+    return [candidate for candidate in candidates if candidate]
+
+
+def codex_binary(candidates=None):
+    if candidates is None:
+        candidates = codex_candidates()
+    for candidate in candidates:
+        try:
+            help_text = subprocess.run([candidate, "exec", "--help"], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "--approvals-reviewer" in help_text and "--effort" in help_text:
+            return candidate
+    return candidates[0] if candidates else None
+
+
 if __name__ == "__main__":
     use_utf8_stdio()
     parser = argparse.ArgumentParser(description="一次性监听 Pirten 交接并新建 Codex CLI 会话")
@@ -409,7 +431,7 @@ if __name__ == "__main__":
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
         parser.error("项目目录无效")
-    binary = shutil.which("codex")
+    binary = codex_binary()
     if (args.desktop or args.show_thread) and sys.platform != "darwin":
         print("桌面交接需要 macOS。")
         sys.exit(1)

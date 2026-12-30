@@ -278,3 +278,27 @@ class StartupHandoffTests(unittest.TestCase):
                 command = spawn.call_args.args[0]
                 self.assertEqual(command[:2], ["codex", "exec"])
                 self.assertEqual(command[command.index("--model") + 1], "pirten/gpt-6.3-astra")
+
+
+class CodexBinaryTests(unittest.TestCase):
+    def test_skips_binary_without_required_exec_flags(self):
+        old = "C:/fake/old/codex.exe"
+        new = "C:/fake/new/codex.exe"
+
+        def fake_run(command, **kwargs):
+            text = "--approvals-reviewer --effort" if command[0] == new else "--sandbox"
+            return subprocess.CompletedProcess(command, 0, stdout=text)
+
+        with patch("subprocess.run", side_effect=fake_run):
+            self.assertEqual(runner["codex_binary"]([old, new]), new)
+            self.assertEqual(runner["codex_binary"]([old]), old)
+            self.assertIsNone(runner["codex_binary"]([]))
+
+    def test_launch_uses_full_access_sandbox(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index("--sandbox") + 1], "danger-full-access")
