@@ -209,7 +209,7 @@ class HandoffPromptTests(unittest.TestCase):
         path = self.handoff('# 支付双后端对照 · 01～23 已合入，下一版 24 交班前查在途款\n\n## 1. 当前总目标\n目标 已完成 验证 下一步 约束\n')
         prompt = runner['resume_prompt'](path)
         self.assertEqual(prompt, '继续第 24 版迭代（交班前查在途款）：' + runner['CONTINUE'])
-        for phrase in ('MISSION.md', '不要停在阶段成果', '新开一个会话', '继续执行', '仅执行原任务授权范围内的工作'):
+        for phrase in ('MISSION.md', '不要停在阶段成果', '250K', '下一场开场白', '新开一个会话', '继续执行', '仅执行原任务授权范围内的工作'):
             self.assertIn(phrase, prompt)
 
     def test_opening_prefers_next_iteration_over_completed_one(self):
