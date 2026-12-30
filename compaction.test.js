@@ -238,16 +238,40 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     assert.equal(onProvider(encryptedBody, logCtx), undefined)
     assert.equal(logged.length, 2)
 
-    // Genuine >=180K token text -> triggers handoff warning
-    const hugeTextBody = {
+    // ~190K real tokens of ASCII text (760K chars) -> handoff point, not CRITICAL
+    const largeTextBody = {
       input: [
-        { role: "user", content: "x".repeat(600000) },
+        { role: "user", content: "x".repeat(760000) },
         { role: "assistant", content: "ok" },
       ],
     }
-    assert.equal(onProvider(hugeTextBody, logCtx), undefined)
+    assert.equal(onProvider(largeTextBody, logCtx), undefined)
     assert.equal(logged.length, 3)
-    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point:/)
+    assert.match(logged[2], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
+    assert.ok(!logged[2].includes("CRITICAL"))
+
+    // ~240K ASCII tokens -> CRITICAL
+    const criticalTextBody = {
+      input: [
+        { role: "user", content: "x".repeat(960000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(criticalTextBody, logCtx), undefined)
+    assert.equal(logged.length, 4)
+    assert.match(logged[3], /\[magpie-turn-guard\] pirten CRITICAL: 1 turns/)
+
+    // Non-ASCII text still counts about one token per character.
+    const cjkBody = {
+      input: [
+        { role: "user", content: "\u4e2d".repeat(190000) },
+        { role: "assistant", content: "ok" },
+      ],
+    }
+    assert.equal(onProvider(cjkBody, logCtx), undefined)
+    assert.equal(logged.length, 5)
+    assert.match(logged[4], /\[magpie-turn-guard\] pirten handoff point: 1 turns/)
+    assert.ok(!logged[4].includes("CRITICAL"))
   } finally {
     console.log = origLog
   }

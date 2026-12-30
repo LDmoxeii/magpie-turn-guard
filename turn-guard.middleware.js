@@ -56,16 +56,19 @@ const RESPONSES_OUTPUT_TYPES = new Set([
   "computer_call_output",
 ])
 
-function estimateTokens(value) {
-  if (typeof value === "string") {
-    if (value.startsWith("data:image/")) return 2048
-    const step = Math.max(1, Math.ceil(value.length / 128))
-    let nonAscii = 0
-    for (let pos = 0; pos < value.length; pos += step) {
-      if (value.charCodeAt(pos) > 127) nonAscii++
-    }
-    return Math.ceil((value.length + 2 * Math.min(value.length, nonAscii * step)) / 3)
+function estimateTextTokens(value, asciiCharsPerToken) {
+  if (value.startsWith("data:image/")) return 2048
+  const step = Math.max(1, Math.ceil(value.length / 128))
+  let nonAscii = 0
+  for (let pos = 0; pos < value.length; pos += step) {
+    if (value.charCodeAt(pos) > 127) nonAscii++
   }
+  const nonAsciiChars = Math.min(value.length, nonAscii * step)
+  return Math.ceil((value.length - nonAsciiChars) / asciiCharsPerToken + nonAsciiChars)
+}
+
+function estimateTokens(value) {
+  if (typeof value === "string") return estimateTextTokens(value, 3)
   if (!value || typeof value !== "object") return 1
   let tokens = 2
   if (Array.isArray(value)) {
@@ -1030,9 +1033,12 @@ const PIRTEN_HANDOFF_WARN_TURNS = 78
 const PIRTEN_HANDOFF_CRITICAL_TURNS = 92
 const PIRTEN_HANDOFF_WARN_TOKENS = 180000
 const PIRTEN_HANDOFF_CRITICAL_TOKENS = 230000
+// English/code JSON tokenizes at roughly 4 ASCII characters per token; the old
+// 3-char estimate overreported by ~35% and fired CRITICAL below 200K real tokens.
+const PIRTEN_ASCII_CHARS_PER_TOKEN = 4
 
 function estimatePirtenTokens(value) {
-  if (typeof value === "string") return estimateTokens(value)
+  if (typeof value === "string") return estimateTextTokens(value, PIRTEN_ASCII_CHARS_PER_TOKEN)
   if (!value || typeof value !== "object") return 1
   let tokens = 2
   if (Array.isArray(value)) {
@@ -1042,7 +1048,7 @@ function estimatePirtenTokens(value) {
   } else {
     for (const key of Object.keys(value)) {
       if (key === "encrypted_content" || key === "signature") continue
-      tokens += 3 + Math.ceil(key.length / 3) + estimatePirtenTokens(value[key])
+      tokens += 3 + Math.ceil(key.length / PIRTEN_ASCII_CHARS_PER_TOKEN) + estimatePirtenTokens(value[key])
     }
   }
   return tokens
