@@ -27,7 +27,8 @@ CONTINUE = (
     "核对当前代码与进度后，从「下一步」继续完成剩余任务。"
     "一版或一个子任务完成、交接清单写完都不代表整体完成；只要项目整体目标（见 MISSION.md，如有）尚未达成、用户未暂停且没有授权内无法解决的阻塞，"
     "就按顺序继续推进下一项授权工作，不要停在阶段成果。"
-    "接近 78～80 轮或 180K～200K tokens 时，按 AGENTS.md 的交接规则写好 HANDOFF.md，并在收尾消息中提示新开一个会话阅读 HANDOFF.md 继续执行。"
+    "接近 78～80 轮或 180K～200K tokens 时，按 AGENTS.md 的交接规则写好 HANDOFF.md，并在第四节第一条指令之前单独写一行「下一场开场白：…」（写明下一版的迭代编号或要处理的具体模块，"
+    "说明这是已授权的持续任务、按 MISSION.md 继续推进且不要停在阶段成果），收尾消息中也附上这一行，并提示新开一个会话阅读 HANDOFF.md 继续执行。"
     "仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
 )
 
@@ -61,12 +62,49 @@ def handoff_subject(text):
     return f"第 {number} 版迭代（{clip(topic)}）" if topic else f"第 {number} 版迭代"
 
 
-def resume_prompt(path, base=PROMPT):
-    """Prefix the opening line with the handoff's iteration so a relayed session is not mistaken for the previous one."""
+OPENING = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*|__)?下一场开场白(?:\*\*|__)?\s*[:：]\s*(.+?)\s*$", re.MULTILINE)
+
+
+def handoff_opening(text):
+    """Return the next session opening written as '下一场开场白：…' in a handoff or reply, or None."""
+    match = OPENING.search(text or "")
+    if not match:
+        return None
+    opening = match.group(1).strip().strip("`").strip()
+    opening = opening.strip("“”\"")
+    return opening if opening and len(opening) <= 500 else None
+
+
+def last_reply(path):
+    """Return the last completed turn's final message from a rollout, or None."""
     try:
-        subject = handoff_subject(path.read_text(encoding="utf-8"))
+        with path.open("rb") as stream:
+            stream.readline()
+            message = None
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("type") == "event_msg":
+                    payload = record.get("payload") or {}
+                    if payload.get("type") == "task_complete":
+                        message = payload.get("last_agent_message") or ""
+            return message
+    except (OSError, ValueError, UnicodeError):
+        return None
+
+
+def resume_prompt(path, base=PROMPT, reply=None):
+    """Use the handoff's own 下一场开场白 line first, then the last reply's, then the title, else base."""
+    try:
+        text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        return base
+        text = ""
+    opening = handoff_opening(text) or handoff_opening(reply or "")
+    if opening:
+        return opening if CONTINUE in opening else f"{opening}\n\n{CONTINUE}"
+    subject = handoff_subject(text)
     return f"继续{subject}：{CONTINUE}" if subject else base
 
 
@@ -160,8 +198,8 @@ def handoff(path):
     return path.stat().st_mtime, hashlib.sha256(content).hexdigest()
 
 
-def open_desktop(project, model):
-    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + resume_prompt(Path(project) / "HANDOFF.md")
+def open_desktop(project, model, opening=None):
+    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + (opening or resume_prompt(Path(project) / "HANDOFF.md"))
     query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
     subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -185,13 +223,13 @@ class LaunchFailed(OSError):
     """Popen failed before the CLI could accept a task."""
 
 
-def launch(binary, project, provider, model, effort=None, managed=False, show=False):
+def launch(binary, project, provider, model, effort=None, managed=False, show=False, prompt=None):
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
     if effort:
         command.extend(["--effort", effort])
-    command.append(resume_prompt(Path(project) / "HANDOFF.md"))
+    command.append(prompt or resume_prompt(Path(project) / "HANDOFF.md"))
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     try:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
@@ -299,7 +337,7 @@ def record_status(path, history, digest, status):
     history.update(updated)
 
 
-def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected):
+def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected, prompt=None):
     digest = current[1]
     if history.get(digest) not in (None, "failed"):
         return
@@ -307,9 +345,9 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
         record_status(path, history, digest, "starting")
         try:
             if desktop:
-                open_desktop(project, candidate[1])
+                open_desktop(project, candidate[1], prompt)
             else:
-                launch(binary, project, *candidate, managed=managed, show=show)
+                launch(binary, project, *candidate, managed=managed, show=show, prompt=prompt)
         except LaunchFailed:
             record_status(path, history, digest, "failed")
             if attempt:
@@ -402,7 +440,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                         continue
                     candidate = completed_session(path, project, modified)
                     if candidate:
-                        candidates.append(candidate)
+                        candidates.append((candidate, path))
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     continue
             if len(candidates) > 1:
@@ -414,9 +452,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 continue
             if handoff(target) != current or (managed and disconnected(0)):
                 continue
+            candidate, source = candidates[0]
+            prompt = resume_prompt(target, reply=last_reply(source))
             previous = current
-            resume_once(state_path, history, current, project, binary, candidates[0],
-                        managed, desktop, show, disconnected)
+            resume_once(state_path, history, current, project, binary, candidate,
+                        managed, desktop, show, disconnected, prompt=prompt)
             if not managed:
                 return
 

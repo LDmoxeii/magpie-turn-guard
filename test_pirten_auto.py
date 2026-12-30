@@ -237,6 +237,30 @@ class HandoffPromptTests(unittest.TestCase):
         self.assertEqual(runner['resume_prompt'](path), runner['PROMPT'])
         self.assertEqual(runner['resume_prompt'](path.with_name('missing.md')), runner['PROMPT'])
 
+    def test_opening_prefers_the_line_the_handoff_wrote(self):
+        opening = '继续第 25 版迭代（支付轨迹）：请先读 AGENTS.md、MISSION.md 与 HANDOFF.md，核对现状后从下一步继续，不要停在阶段成果。'
+        path = self.handoff('# 支付双后端对照 · 第 24 版已合入，下一版 25 支付轨迹\n\n## 4. 未完成事项与下一步第一条指令\n\n**下一场开场白**：' + opening + '\n\n1. 下一步\n\n目标 已完成 验证 下一步 约束\n')
+        self.assertEqual(runner['resume_prompt'](path), opening + '\n\n' + runner['CONTINUE'])
+
+    def test_opening_uses_last_reply_when_handoff_has_no_line(self):
+        path = self.handoff('# 支付双后端对照 · 第 24 版已合入，下一版 25 支付轨迹\n目标 已完成 验证 下一步 约束\n')
+        reply = '已收尾。\n下一场开场白：继续第 25 版迭代（支付轨迹）\n持续任务：HANDOFF｜第 25 版待做'
+        self.assertEqual(runner['resume_prompt'](path, reply=reply),
+                         '继续第 25 版迭代（支付轨迹）\n\n' + runner['CONTINUE'])
+
+    def test_last_reply_reads_the_latest_completed_message(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        rollout = Path(folder.name) / 'rollout.jsonl'
+        records = [
+            {'type': 'session_meta', 'payload': {}},
+            {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': '旧回复'}},
+            {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': '下一场开场白：继续第 25 版迭代（支付轨迹）'}},
+        ]
+        rollout.write_text('\n'.join(json.dumps(record) for record in records) + '\n', encoding='utf-8')
+        self.assertEqual(runner['last_reply'](rollout), '下一场开场白：继续第 25 版迭代（支付轨迹）')
+        self.assertIsNone(runner['last_reply'](rollout.with_name('missing.jsonl')))
+
     def test_launch_gives_child_the_iteration_prompt(self):
         path = self.handoff('# 第 24 版 · 在途款\n目标 已完成 验证 下一步 约束\n')
         with patch('subprocess.Popen') as spawn:
