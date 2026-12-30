@@ -609,7 +609,8 @@ if pirten_guard is None:
     pirten_guard = opts.get("callGuardEnabled", True)
 pirten_guard = pirten_guard is not False
 providers = [str(p).strip().lower() for p in (opts.get("providers") or []) if isinstance(p, str)]
-pirten_selected = "*" in providers or "pirten" in providers
+# Pirten protection is matched by the pirten/ model prefix (see turn-guard.middleware.js), not by the provider list.
+pirten_selected = pirten_guard
 prov_file = os.path.join(cfg_dir, "providers.json")
 residual = []
 if os.path.isfile(prov_file):
