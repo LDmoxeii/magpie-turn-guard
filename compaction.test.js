@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { onProvider } from "./turn-guard.middleware.js"
+import { onProvider, onEvent, onResponse, sessionMetrics } from "./turn-guard.middleware.js"
 
 const ctx = {
   provider: { id: "pirten" },
@@ -286,4 +286,48 @@ test("budget recheck counts protected content and reports an irreducible overrun
   assert.deepEqual(result.input.slice(-2), input.slice(-2))
   assert.match(logs.join(" "), /over budget after fold/)
   assert.doesNotMatch(logs.join(" "), /private/)
+})
+
+
+test('session metrics respect scope, pending tools and compact requests', () => {
+  const request = { model: 'pirten/demo', input: [...history(70), { role: 'user', content: 'go' }, call('a'), call('b'), output('b')] }
+  const metrics = sessionMetrics(request, ctx)
+  assert.equal(metrics.turns, 71)
+  assert.equal(metrics.pending, 1)
+  assert.ok(metrics.tokens > 0)
+  assert.equal(sessionMetrics(request, { ...ctx, path: '/responses/compact' }), undefined)
+  assert.equal(sessionMetrics({ ...request, model: 'other/demo' }, ctx), undefined)
+  assert.equal(sessionMetrics(request, { ...ctx, options: { ...ctx.options, enabled: false } }), undefined)
+})
+
+test('structured errors produce one safe hint and never replay or rewrite output', t => {
+  const logs = []
+  t.mock.method(console, 'log', message => logs.push(message))
+  const context = { ...ctx, state: {}, options: { ...ctx.options, logCompactions: true } }
+  onProvider({ input: history(70) }, context)
+  assert.match(logs.pop(), /prepare/)
+  const error = { code: 'invalid_vault_reference', message: 'private' }
+  assert.equal(onEvent({ type: 'response.output_text.delta', delta: error.message }, context), undefined)
+  assert.equal(onEvent({ type: 'response.failed', response: { error } }, context), undefined)
+  context.status = 400
+  assert.equal(onResponse({ error }, context), undefined)
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /历史引用失效/)
+  assert.doesNotMatch(logs[0], /private/)
+  onProvider({ input: history(2) }, context)
+  onResponse({ error: { code: 'context_length_exceeded' } }, context)
+  assert.match(logs[1], /HANDOFF/)
+})
+
+test('bounded digest retains early goal, latest correction, evidence and closing marker', () => {
+  const input = [{ role: 'user', content: 'start' }]
+  for (let index = 0; index < 25; index++) {
+    input.push({ role: 'assistant', content: 'report'.repeat(300) })
+    input.push({ role: 'user', content: (index === 0 ? 'original' : '') + '😀'.repeat(600) + (index === 8 ? 'correction' : '') })
+  }
+  input.splice(17, 1, call('b'), output('b'))
+  const folded = onProvider({ input }, { ...foldContext, options: { ...foldContext.options, maxDigestChars: 2000 } })
+  const digest = folded.input[1].content[0].text
+  assert.ok(digest.length <= 2000)
+  for (const term of ['original', 'correction', 'done', '</turn-guard-checkpoint>']) assert.ok(digest.includes(term), term)
 })

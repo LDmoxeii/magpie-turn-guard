@@ -3,8 +3,35 @@ import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createInterface } from 'node:readline'
+import { publish } from './snapshot.js'
 
 const watchers = new Map()
+let lastResult = 0
+let resultTime = 0
+let heartbeat
+
+function listenerStatus(result) {
+  if (result) {
+    lastResult = result
+    resultTime = Date.now()
+  }
+  const ready = Array.from(watchers.values()).filter(entry => entry.ready).length
+  publish('listener', { ready, total: watchers.size, result: lastResult, resultTime, heartbeat: Date.now() })
+}
+
+function watcherMessage(entry, line) {
+  console.log(entry.label, line)
+  if (line.includes('已开始监听')) entry.ready = true
+  if (line.includes('续跑结束')) listenerStatus(1)
+  else if (line.includes('已请求打开 Codex')) listenerStatus(2)
+  else if (line.includes('启动失败')) listenerStatus(3)
+  else if (line.includes('待核对')) listenerStatus(4)
+  else if (line.includes('交接记录损坏')) listenerStatus(5)
+  else if (line.includes('正在创建新的')) listenerStatus(6)
+  else if (line.includes('未匹配到有效')) listenerStatus(7)
+  else if (line.includes('已开始监听')) listenerStatus()
+}
 
 function selectedProjects(options) {
   const selected = new Map()
@@ -38,13 +65,18 @@ function startWatcher(project, label, desktop) {
     cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  const entry = { child, label, desktop }
+  const entry = { child, label, desktop, ready: false }
   watchers.set(project, entry)
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', chunk => console.log(entry.label, chunk.trim()))
+  createInterface({ input: child.stdout }).on('line', line => {
+    if (watchers.get(project) === entry) watcherMessage(entry, line)
+  })
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
   child.once('close', code => {
-    if (watchers.get(project) === entry) watchers.delete(project)
+    if (watchers.get(project) === entry) {
+      watchers.delete(project)
+      listenerStatus(lastResult === 5 ? 5 : 8)
+    }
     if (code) console.error(entry.label, '自动续跑监听退出，请检查项目、交接规则和本机环境')
   })
 }
@@ -63,5 +95,11 @@ export default async function turnGuard(input, options = {}) {
   for (const [project, label] of selected) {
     if (!watchers.has(project)) startWatcher(project, label, desktop)
   }
+  clearInterval(heartbeat)
+  if (selected.size) {
+    heartbeat = setInterval(listenerStatus, 30000)
+    heartbeat.unref()
+  }
+  listenerStatus()
   return {}
 }

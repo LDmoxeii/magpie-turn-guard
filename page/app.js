@@ -565,8 +565,8 @@ function scheduleSave({ immediate = false, reason = "", normalize = false } = {}
   }
 }
 
-async function copyTextWithFeedback(text, okLabel) {
-  const statusEl = document.getElementById("pirten-copy-status")
+async function copyTextWithFeedback(text, okLabel, statusId = "pirten-copy-status") {
+  const statusEl = document.getElementById(statusId)
   let copied = false
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -598,6 +598,73 @@ async function copyTextWithFeedback(text, okLabel) {
   }, 3000)
 }
 
+function healthLevel(turns, tokens, calls) {
+  const count = Math.max(turns, calls)
+  if (count >= 90 || tokens >= 220000) return 3
+  if (count >= 78 || tokens >= 180000) return 2
+  if (count >= 70 || tokens >= 160000) return 1
+  return 0
+}
+
+function renderHealth() {
+  const styles = getComputedStyle(document.documentElement)
+  const read = key => {
+    const value = styles.getPropertyValue("--guard-" + key).trim()
+    return /^\d+$/.test(value) ? Number(value) : -1
+  }
+  const field = id => document.getElementById("health-" + id)
+  const observed = read("observed")
+  const turns = read("turns")
+  const tokens = read("tokens")
+  const calls = read("calls")
+  const level = healthLevel(turns, tokens, calls)
+  const available = observed > 0 && turns >= 0 && tokens >= 0
+  field("heading").closest("section").dataset.level = available ? level : 0
+  field("time").textContent = available ? "最近请求 · " + new Date(observed).toLocaleString() : "等待本机请求"
+  field("turns").textContent = available ? turns + " / 100" : "—"
+  field("tokens").textContent = available ? (tokens / 1000).toFixed(1) + "K / 250K" : "—"
+  field("calls").textContent = available && calls >= 0 ? calls : "—"
+  field("pending").textContent = available && read("pending") >= 0 ? read("pending") : "—"
+  document.getElementById("turn-meter").value = Math.max(turns, 0)
+  document.getElementById("token-meter").value = Math.max(tokens, 0)
+  const advice = ["正常 · 本机请求按会话统计，宿主重载后重新计数。", "提前提醒 · 请整理目标、进度和验证结果。",
+    "建议交接 · 请写好 HANDOFF.md，核对待返回工具后再续接。", "接近上限 · 请尽快保存进度，核对已有会话后交接。"]
+  field("advice").textContent = available ? advice[level] : "显示最近一次显式 Pirten Responses 请求。暂无数据时可查看 Magpie 日志。"
+  const fresh = Date.now() - read("heartbeat") < 75000
+  field("listener").textContent = !listenerEnabled() ? "监听未启用" : !fresh ? "等待监听心跳" :
+    "监听就绪 " + read("ready") + " / " + read("total")
+  const results = ["暂无交接记录", "续跑完成", "已打开草稿，请核对", "启动失败，检查 CLI 权限", "结果待核对，请检查已有会话",
+    "记录损坏或无法读取", "正在启动或续跑", "未匹配完成事件", "监听退出，请检查项目和运行环境"]
+  field("result").textContent = (results[read("result")] || results[0]) +
+    (read("resultTime") > 0 ? " · " + new Date(read("resultTime")).toLocaleTimeString() : "")
+}
+
+function listenerEnabled() {
+  return document.getElementById("pirten-auto").checked && document.getElementById("enabled-toggle").checked &&
+    document.getElementById("pirten-guard-toggle").checked
+}
+
+function refreshHealth() {
+  if (document.hidden) return
+  for (const name of ["session", "listener"]) {
+    const link = document.createElement("link")
+    link.rel = "stylesheet"
+    link.href = name + ".css?t=" + Date.now()
+    link.onload = () => {
+      document.getElementById("snapshot-" + name)?.remove()
+      link.id = "snapshot-" + name
+      renderHealth()
+    }
+    link.onerror = () => {
+      link.remove()
+      document.getElementById("snapshot-" + name)?.remove()
+      renderHealth()
+    }
+    document.head.appendChild(link)
+  }
+  renderHealth()
+}
+
 async function init() {
   if (typeof magpie !== "undefined") {
     await magpie.ready
@@ -625,6 +692,12 @@ async function init() {
     lastSavedSerialized = JSON.stringify(collectForm())
   }
 
+  refreshHealth()
+  setInterval(refreshHealth, 5000)
+  document.addEventListener("visibilitychange", refreshHealth)
+  document.getElementById("health-resume").addEventListener("click", () => {
+    copyTextWithFeedback(PIRTEN_RESUME_PROMPT, "已复制，请先确认没有正在续跑的会话", "health-copy")
+  })
   document.getElementById("enabled-toggle").addEventListener("change", () => {
     syncModeUI()
     scheduleSave({

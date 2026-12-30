@@ -702,6 +702,8 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for root, dirs, files in os.walk(plugin_dir):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_NAMES and not d.startswith("."))
         for fname in sorted(files):
+            if fname in ("session.css", "listener.css") or fname.endswith(".tmp"):
+                continue
             if fname in SKIP_NAMES or any(fname.endswith(ext) for ext in SKIP_EXTS):
                 continue
             if fname.startswith(".") and fname != ".gitignore":

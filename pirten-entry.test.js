@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { delimiter, join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -124,4 +125,34 @@ test('settings round-trip explicit aliases and group them with Pirten only', () 
   ui.fillForm({ providers: ['mirror'] })
   assert.equal(fields['pirten-aliases'].value, '')
   assert.equal(fields['provider-chips'].children.length, 1)
+})
+
+
+test('local hook separates sessions and publishes numeric counters only', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'health-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'page'))
+  for (const file of ['health.hooks.js', 'snapshot.js', 'turn-guard.middleware.js', 'package.json']) {
+    copyFileSync(new URL(file, import.meta.url), join(dir, file))
+  }
+  const hook = await import(pathToFileURL(join(dir, 'health.hooks.js')).href)
+  const request = { model: 'pirten/demo', input: [{ role: 'user', content: 'private text' }] }
+  for (const [session, calls] of [['private-id', 1], ['other', 1], ['private-id', 2], [undefined, -1]]) {
+    assert.equal(await hook.onRequest(request, { session, options: { providers: ['pirten'] } }), undefined)
+    const result = readFileSync(join(dir, 'page', 'session.css'), 'utf8')
+    assert.ok(result.includes('--guard-calls:' + calls + ';'))
+    assert.match(result, /^:root\{(?:--guard-[a-z]+:-?\d+;)+\}$/)
+    assert.doesNotMatch(result, /private/)
+  }
+})
+
+test('health thresholds use the most urgent signal', () => {
+  const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
+  const level = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\nhealthLevel'))
+  assert.equal(level(69, 159999, -1), 0)
+  for (const [turns, tokens, expected] of [[70, 160000, 1], [78, 180000, 2], [90, 220000, 3]]) {
+    assert.equal(level(turns, 0, 0), expected)
+    assert.equal(level(0, tokens, 0), expected)
+    assert.equal(level(0, 0, turns), expected)
+  }
 })

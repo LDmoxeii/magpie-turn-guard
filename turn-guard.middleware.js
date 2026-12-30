@@ -213,7 +213,7 @@ function isResponsesCallItem(it) {
 function cleanInlineText(s, maxLen) {
   if (typeof s !== "string" || s.length === 0) return ""
   if (s.startsWith("data:image/") || s.startsWith("data:application/")) return "[binary-data]"
-  let out = s
+  let out = s.replace(/data:[\w.+/-]+;base64,[a-z0-9+/=_-]+/gi, "[binary-data]")
   if (out.indexOf("<environment_context>") >= 0) {
     out = out.replace(/<environment_context>[\s\S]*?<\/environment_context>/g, "")
   }
@@ -519,12 +519,32 @@ function buildResponsesDigest(foldedItems, meta, opts) {
     `</${tag}>`
   )
 
-  let full = sections.join("\n\n")
-  if (full.length > opts.maxDigestChars) {
-    const closeTag = `\n...\n</${tag}>`
-    full = full.slice(0, opts.maxDigestChars - closeTag.length) + closeTag
-  }
-  return full
+  const full = sections.join("\n\n")
+  if (full.length <= opts.maxDigestChars) return full
+
+  // Reserve both ends of the task and the newest evidence before truncating.
+  const heading = sections[0]
+  const ending = sections[sections.length - 1]
+  const groups = [
+    ["用户目标与最近纠偏", userSteers, 4],
+    ["目标及计划", [latestGoal, latestPlan].filter(Boolean), 2],
+    ["近期变更", Array.from(touchedFiles.keys()).slice(-30), 1],
+    ["进展及子任务", subagentReports.slice(-3).concat(assistantCheckpoints.slice(-5)), 2],
+    ["最近工具结果", commandLogs.slice(-8), 2],
+  ].filter(group => group[1].length)
+  const weight = groups.reduce((sum, group) => sum + group[2], 0)
+  const available = opts.maxDigestChars - heading.length - ending.length - 4
+  const summary = groups.map(([label, entries, share]) => {
+    const prefix = "## " + label + "（节选）\n"
+    const limit = Math.floor(available * share / weight) - prefix.length - 2
+    const text = entries.join("\n")
+    if (text.length <= limit) return prefix + text
+    const head = Math.floor((limit - 5) * 0.4)
+    const first = text.slice(0, head).replace(/[\uD800-\uDBFF]$/, "")
+    const last = text.slice(-(limit - head - 5)).replace(/^[\uDC00-\uDFFF]/, "")
+    return prefix + first + "\n...\n" + last
+  })
+  return [heading, ...summary, ending].join("\n\n")
 }
 
 function segmentResponsesInput(input) {
@@ -1027,9 +1047,9 @@ function redactPirtenBody(body, logEnabled) {
 }
 
 const PIRTEN_HANDOFF_WARN_TURNS = 78
-const PIRTEN_HANDOFF_CRITICAL_TURNS = 92
+const PIRTEN_HANDOFF_CRITICAL_TURNS = 90
 const PIRTEN_HANDOFF_WARN_TOKENS = 180000
-const PIRTEN_HANDOFF_CRITICAL_TOKENS = 230000
+const PIRTEN_HANDOFF_CRITICAL_TOKENS = 220000
 
 function estimatePirtenTokens(value) {
   if (typeof value === "string") return estimateTokens(value)
@@ -1048,6 +1068,23 @@ function estimatePirtenTokens(value) {
   return tokens
 }
 
+export function sessionMetrics(body, ctx) {
+  if (!body || !Array.isArray(body.input) || !body.input.length || hasResponsesCompaction(body.input) ||
+      (ctx.protocol && ctx.protocol !== "responses") || /\/compact\/?$/.test(ctx.path || "")) return
+  const model = body.model || ctx.model
+  if (typeof model !== "string" || !model.includes("/")) return
+  const id = model.split("/")[0].toLowerCase()
+  const opts = resolveOptions(ctx.options)
+  if (!opts.pirtenGuardEnabled || !isPirten(id, opts) || !matchesProvider({ provider: { id } }, opts)) return
+  const pending = new Set()
+  for (const item of body.input) {
+    if (!item || !item.call_id || item.execution === "server") continue
+    if (isResponsesCallItem(item)) pending.add(item.call_id)
+    if (isResponsesOutputItem(item)) pending.delete(item.call_id)
+  }
+  return { turns: segmentResponsesInput(body.input).turns.length, tokens: estimatePirtenTokens(body), pending: pending.size }
+}
+
 function logPirtenHandoffReminder(body, protocol, opts) {
   if (!opts.logCompactions || typeof console === "undefined" || typeof console.log !== "function") return
   if (protocol !== "responses" && (protocol || !Array.isArray(body.input))) return
@@ -1064,6 +1101,8 @@ function logPirtenHandoffReminder(body, protocol, opts) {
     console.log(
       `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — reached official 78~80 turns / 180K~200K handoff threshold; write HANDOFF.md and open a new session (https://free.pirten.com/handoff)`
     )
+  } else if (turnCount >= 70 || estTokens >= 160000) {
+    console.log("[magpie-turn-guard] pirten prepare: " + turnCount + " turns / ~" + approxK + "K tokens，建议整理进度")
   }
 }
 
@@ -1136,7 +1175,35 @@ export function onRequest(body, ctx) {
   }
 }
 
+export const events = ["error", "response.failed", "response.incomplete"]
+
+function reportFailure(error, ctx) {
+  if (!ctx?.state?.guardReport || !error || typeof error !== "object") return
+  const message = [error.code, error.type, error.message].filter(v => typeof v === "string").join(" ")
+  let advice = "请核对会话和工具执行结果后再继续"
+  if (/累计调用|会话已达.{0,8}轮|上下文.{0,18}上限|context_length_exceeded/i.test(message)) advice = "会话达到限制，请核对进度并通过 HANDOFF.md 交接"
+  else if (/invalid_vault_reference|历史上下文引用无效/i.test(message)) advice = "历史引用失效，请使用安全恢复指令"
+  else if (/tool.{0,20}(output|result)|工具结果缺失/i.test(message)) advice = "请检查工具调用及返回结果是否配对"
+  else if (/reasoning|推理数据/i.test(message)) advice = "请核对模型与推理设置"
+  else if (/敏感|凭据|密钥|sensitive/i.test(message)) advice = "请在本地核实敏感信息"
+  ctx.state.guardReport = false
+  console.log("[magpie-turn-guard] Pirten 请求异常：" + advice)
+}
+
+export function onEvent(event, ctx) {
+  if (event?.type === "response.failed" || event?.type === "response.incomplete") {
+    reportFailure(event.response?.error || event.response?.incomplete_details || {}, ctx)
+  } else if (event?.type === "error") reportFailure(event.error || event, ctx)
+}
+
+export function onResponse(body, ctx) {
+  if (ctx?.status >= 400 || body?.status === "failed" || body?.status === "incomplete") {
+    reportFailure(body?.error || body?.incomplete_details || {}, ctx)
+  }
+}
+
 export function onProvider(body, ctx) {
+  if (ctx?.state) ctx.state.guardReport = false
   if (!body || typeof body !== "object") return undefined
   if (ctx && typeof ctx.path === "string" && /\/compact\/?$/.test(ctx.path)) return undefined
   const opts = resolveOptions(ctx ? ctx.options : undefined)
@@ -1158,6 +1225,7 @@ export function onProvider(body, ctx) {
       }
       return undefined
     }
+    if (ctx.state) ctx.state.guardReport = opts.logCompactions
     logPirtenHandoffReminder(body, protocol, opts)
     const sanitized = opts.pirtenRedactionEnabled
       ? redactPirtenBody(body, opts.logCompactions)
