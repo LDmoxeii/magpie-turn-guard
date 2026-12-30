@@ -88,3 +88,61 @@ class WindowsCompatTests(unittest.TestCase):
             process.stdout = [json.dumps({"type": "turn.completed"})]
             runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
+
+class CodeyRouterTests(unittest.TestCase):
+    def test_codey_router_route_model_completes_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / "product"
+            other = Path(directory) / "evolution"
+            project.mkdir()
+            other.mkdir()
+            path = project / "rollout.jsonl"
+            records = []
+
+            def add(kind, **payload):
+                records.append(json.dumps(dict(type=kind, payload=payload,
+                                               timestamp=f"1970-01-01T00:00:0{len(records)}Z")))
+
+            add("session_meta", cwd=str(project), source="vscode", model_provider="codey_router",
+                runtime_workspace_roots=[str(project), str(other)])
+            add("event_msg", type="task_started", turn_id="t1")
+            add("turn_context", cwd=str(project), model="route-my75ba87-9hoh75/pirten/gpt-6.3-astra",
+                effort="xhigh", turn_id="t1")
+            add("event_msg", type="task_complete", turn_id="t1",
+                last_agent_message="已到交接点，请新开一个会话，阅读 HANDOFF.md 继续执行")
+            path.write_text("\n".join(records) + "\n")
+            self.assertTrue(runner["route"]("codey_router", "route-my75ba87-9hoh75/pirten/gpt-6.3-astra"))
+            self.assertFalse(runner["route"]("codey_router", "other/model"))
+            self.assertEqual(runner["completed_session"](path, project, 2.5),
+                             ("codey_router", "route-my75ba87-9hoh75/pirten/gpt-6.3-astra", "xhigh"))
+
+    def test_launch_maps_codey_router_to_magpie_gateway(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "C:/demo", "codey_router",
+                             "route-my75ba87-9hoh75/pirten/gpt-6.3-astra", "xhigh", managed=True)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index("-c") + 1], 'model_provider="magpie"')
+            self.assertEqual(command[command.index("--model") + 1], "pirten/gpt-6.3-astra")
+
+    def test_handoff_target_accepts_sibling_workspace_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            sessions = home / "sessions" / "2026" / "12" / "30"
+            sessions.mkdir(parents=True)
+            project = Path(directory) / "product"
+            other = Path(directory) / "evolution"
+            project.mkdir()
+            other.mkdir()
+            handoff = other / "HANDOFF.md"
+            handoff.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
+            rollout = sessions / "rollout-x.jsonl"
+            rollout.write_text(json.dumps({"type": "session_meta", "payload": {
+                "cwd": str(project), "source": "vscode", "model_provider": "codey_router",
+                "runtime_workspace_roots": [str(project), str(other)]}}) + "\n", encoding="utf-8")
+            self.assertEqual(runner["handoff_target"](project, home / "sessions"), handoff)
+            own = project / "HANDOFF.md"
+            own.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
+            self.assertEqual(runner["handoff_target"](project, home / "sessions"), own)

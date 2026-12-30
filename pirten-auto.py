@@ -34,9 +34,16 @@ def timestamp(record):
 
 
 def route(provider, model):
+    if provider == "codey_router":
+        return isinstance(model, str) and bool(re.fullmatch(r"route-[0-9A-Za-z-]+/pirten/[A-Za-z0-9_.-]+", model))
     if not isinstance(model, str) or not re.fullmatch(r"(?:pirten/)?[A-Za-z0-9_.-]+", model):
         return False
     return provider == "pirten" or (provider == "magpie" and model.startswith("pirten/"))
+
+
+def in_project(meta, project):
+    roots = meta.get("runtime_workspace_roots")
+    return meta.get("cwd") == str(project) or (isinstance(roots, list) and str(project) in roots)
 
 
 def completed_session(path, project, modified):
@@ -45,11 +52,12 @@ def completed_session(path, project, modified):
         if first.get("type") != "session_meta":
             return None
         meta = first["payload"]
-        if meta.get("cwd") != str(project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
+        if not in_project(meta, project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
             return None
         provider = meta.get("model_provider")
-        if provider not in ("pirten", "magpie"):
+        if provider not in ("pirten", "magpie", "codey_router"):
             return None
+        cwd = meta.get("cwd")
         active = model = effort = result = None
         context_ready = False
         for line in stream:
@@ -60,7 +68,7 @@ def completed_session(path, project, modified):
             if record.get("type") == "turn_context":
                 if not active or data.get("turn_id") != active:
                     continue
-                if (data.get("cwd") != str(project) or not route(provider, data.get("model"))
+                if (data.get("cwd") != cwd or not route(provider, data.get("model"))
                         or (model and model != data["model"])):
                     active = None
                     continue
@@ -124,6 +132,8 @@ def show_thread(thread_id):
 
 
 def launch(binary, project, provider, model, effort=None, managed=False, show=False):
+    if provider == "codey_router":
+        provider, model = "magpie", model.split("/", 1)[1]
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
@@ -183,6 +193,26 @@ def lock_file(stream):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def handoff_target(project, sessions):
+    target = project / "HANDOFF.md"
+    if target.exists():
+        return target
+    for path in sessions.glob("*/*/*/rollout-*.jsonl"):
+        try:
+            with path.open("rb") as stream:
+                first = json.loads(stream.readline())
+            meta = first.get("payload") or {}
+            roots = meta.get("runtime_workspace_roots")
+            if meta.get("cwd") == str(project) and isinstance(roots, list) and str(project) in roots:
+                for root in roots:
+                    candidate = Path(root) / "HANDOFF.md"
+                    if candidate.is_file():
+                        return candidate
+        except (OSError, ValueError, AttributeError):
+            continue
+    return target
+
+
 def watch(project, home, binary, managed=False, desktop=False, show=False):
     if managed:
         watch_stdin()
@@ -215,7 +245,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             else:
                 print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
-        target = project / "HANDOFF.md"
+        target = handoff_target(project, sessions)
         since = time.time()
         previous = handoff(target)
         print("已开始监听 Pirten 交接。" if managed else "等待本项目下一次 Pirten 交接，Ctrl+C 取消。", flush=True)
