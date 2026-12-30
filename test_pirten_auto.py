@@ -1,3 +1,4 @@
+import datetime
 import errno
 import os
 import subprocess
@@ -5,6 +6,7 @@ import sys
 import json
 import runpy
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -218,3 +220,61 @@ class HandoffPhrasingTests(unittest.TestCase):
             path.write_text("\n".join(records) + "\n")
             self.assertEqual(runner["completed_session"](path, project, 2.5),
                              ("magpie", "pirten/gpt-6.3-astra", "xhigh"))
+
+
+class StartupHandoffTests(unittest.TestCase):
+    def test_touched_since_reads_last_timestamp_when_mtime_is_stale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            path.write_text(
+                json.dumps({"type": "session_meta", "payload": {}, "timestamp": "1970-01-01T00:00:01Z"}) + "\n"
+                + json.dumps({"type": "event_msg", "payload": {}, "timestamp": "1970-01-01T00:00:04Z"}) + "\n",
+                encoding="utf-8")
+            os.utime(path, (1, 1))
+            self.assertLess(path.stat().st_mtime, 3.5)
+            self.assertTrue(runner["touched_since"](path, 3.5))
+            self.assertFalse(runner["touched_since"](path, 4.5))
+
+    def test_watch_resumes_handoff_written_before_it_started(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            project = root / "project"
+            day = home / "sessions" / "2026" / "12" / "30"
+            day.mkdir(parents=True)
+            project.mkdir()
+            now = time.time()
+
+            def iso(stamp):
+                return datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ")
+
+            records = [
+                {"type": "session_meta", "payload": {
+                    "cwd": str(project), "source": "vscode", "model_provider": "magpie"},
+                 "timestamp": iso(now - 12)},
+                {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"},
+                 "timestamp": iso(now - 10)},
+                {"type": "turn_context", "payload": {
+                    "cwd": str(project), "model": "pirten/gpt-6.3-astra",
+                    "effort": "xhigh", "turn_id": "t1"}, "timestamp": iso(now - 9)},
+                {"type": "event_msg", "payload": {
+                    "type": "task_complete", "turn_id": "t1",
+                    "last_agent_message": "交接已写入 HANDOFF.md。请新开会话，阅读 HANDOFF.md 继续执行。"},
+                 "timestamp": iso(now - 1)},
+            ]
+            rollout = day / "rollout-x.jsonl"
+            rollout.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+            handoff_path = project / "HANDOFF.md"
+            handoff_path.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
+            past = now - 5
+            os.utime(handoff_path, (past, past))
+            with patch("time.sleep"), patch("subprocess.Popen") as spawn:
+                process = spawn.return_value.__enter__.return_value
+                process.wait.return_value = 0
+                process.stdout = [json.dumps({"type": "turn.completed"})]
+                runner["watch"](project, home, "codex", managed=False)
+                self.assertTrue(spawn.called)
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[:2], ["codex", "exec"])
+                self.assertEqual(command[command.index("--model") + 1], "pirten/gpt-6.3-astra")

@@ -288,6 +288,26 @@ def resume_once(path, history, current, project, binary, candidate, managed, des
         return
 
 
+def touched_since(path, modified):
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    if info.st_mtime >= modified:
+        return True
+    if not info.st_size:
+        return False
+    with path.open("rb") as stream:
+        stream.seek(max(0, info.st_size - 65536))
+        tail = stream.read()
+    for line in reversed(tail.splitlines()):
+        try:
+            return timestamp(json.loads(line)) >= modified
+        except (ValueError, KeyError, TypeError):
+            continue
+    return True
+
+
 def watch(project, home, binary, managed=False, desktop=False, show=False):
     disconnected = watch_stdin() if managed else time.sleep
     sessions = home / "sessions"
@@ -334,8 +354,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             else:
                 print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
         target = project / "HANDOFF.md"
-        since = time.time()
-        previous = handoff(target)
+        previous = None
         print("已开始监听 Pirten 交接。" if managed else "等待本项目下一次 Pirten 交接，Ctrl+C 取消。", flush=True)
         while True:
             if managed:
@@ -347,13 +366,13 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 current = handoff(target)
             except (FileNotFoundError, UnicodeError):
                 continue
-            if not current or current[0] < since or (previous and previous[1] == current[1]):
+            if not current or (previous and previous[1] == current[1]):
                 continue
             modified, digest = current
             candidates = []
             for path in sessions.glob("*/*/*/rollout-*.jsonl"):
                 try:
-                    if path.is_symlink() or path.stat().st_mtime < modified:
+                    if path.is_symlink() or not touched_since(path, modified):
                         continue
                     candidate = completed_session(path, project, modified)
                     if candidate:
