@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { delimiter, isAbsolute, join, parse } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const watchers = new Map()
@@ -17,7 +17,7 @@ function selectedProjects(options) {
     const label = '[magpie-turn-guard] 项目行 ' + (index + 1)
     try {
       const project = isAbsolute(path) && realpathSync(path)
-      if (!project || project === '/') throw new Error('invalid path')
+      if (!project || project === parse(project).root) throw new Error('invalid path')
       if (!selected.has(project)) selected.set(project, label)
     } catch {
       console.error(label, '目录无效，请填写可访问的绝对路径')
@@ -27,7 +27,7 @@ function selectedProjects(options) {
 }
 
 function startWatcher(project, label, desktop) {
-  const extra = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', join(homedir(), '.local/bin'),
+  const extra = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', join(homedir(), '.local/bin'),
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS', '/Applications/Codex.app/Contents/Resources']
   const script = fileURLToPath(new URL('./pirten-auto.py', import.meta.url))
   const args = ['-I', '-u', script, '--managed']
@@ -40,7 +40,8 @@ function startWatcher(project, label, desktop) {
   })
   const entry = { child, label, desktop }
   watchers.set(project, entry)
-  child.stdout.on('data', chunk => console.log(entry.label, chunk.toString().trim()))
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => console.log(entry.label, chunk.trim()))
   child.once('error', () => console.error(entry.label, '启动失败，请检查 Python 3 和 Codex CLI'))
   child.once('close', code => {
     if (watchers.get(project) === entry) watchers.delete(project)

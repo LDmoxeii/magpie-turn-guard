@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { onProvider } from "./turn-guard.middleware.js"
+import { onProvider, onEvent, onResponse } from "./turn-guard.middleware.js"
 
 const ctx = {
   provider: { id: "pirten" },
@@ -251,4 +251,22 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
   } finally {
     console.log = origLog
   }
+})
+
+test("structured errors produce one safe hint and never replay or rewrite output", t => {
+  const logs = []
+  t.mock.method(console, "log", message => logs.push(message))
+  const context = { ...ctx, state: {}, options: { ...ctx.options, logCompactions: true } }
+  onProvider({ input: history(70) }, context)
+  const error = { code: "invalid_vault_reference", message: "private" }
+  assert.equal(onEvent({ type: "response.output_text.delta", delta: error.message }, context), undefined)
+  assert.equal(onEvent({ type: "response.failed", response: { error } }, context), undefined)
+  context.status = 400
+  assert.equal(onResponse({ error }, context), undefined)
+  assert.equal(logs.length, 1)
+  assert.match(logs[0], /历史引用失效/)
+  assert.doesNotMatch(logs[0], /private/)
+  onProvider({ input: history(2) }, context)
+  onResponse({ error: { code: "context_length_exceeded" } }, context)
+  assert.match(logs[1], /HANDOFF/)
 })

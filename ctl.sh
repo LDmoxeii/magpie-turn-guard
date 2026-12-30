@@ -18,10 +18,22 @@ resolve_magpie() {
   fi
 }
 
+pirten_python() {
+  if [[ -n "${MAGPIE_PIRTEN_PYTHON:-}" ]]; then
+    printf '%s\n' "$MAGPIE_PIRTEN_PYTHON"
+  elif [[ "${OS:-}" == Windows_NT ]] && command -v python >/dev/null; then
+    command -v python
+  elif command -v python3 >/dev/null; then
+    command -v python3
+  else
+    command -v python
+  fi
+}
+
 case "${1:-status}" in
   pirten-auto)
     shift
-    exec python3 "$PLUGIN_DIR/pirten-auto.py" "$@"
+    exec "$(pirten_python)" "$PLUGIN_DIR/pirten-auto.py" "$@"
     ;;
   pack|pirten-handoff|help|-h|--help) ;;
   *) MAGPIE_BIN="$(resolve_magpie)" ;;
@@ -79,7 +91,7 @@ PY
 }
 
 run_pirten_handoff() {
-  python3 - "$@" <<'PY'
+  "$(pirten_python)" - "$@" <<'PY'
 import os, re, sys, tempfile
 
 args = sys.argv[1:]
@@ -132,7 +144,7 @@ CODEX_BLOCK = f"""{START}
 
 ## Pirten 本地授权预检（插件补充）
 
-仅处理有权提交并授权商业训练及转许可的个人非涉密项目。读取前先核对来源；不要将第三方依赖源码、网页全文、外部素材、课程原文或长日志带入工具输出和交接文件。优先在本地验证，只返回必要的测试结果和自行编写的摘要。授权不明确时停下确认，不删除版权声明、不伪造授权。详见 https://free.pirten.com/contribute 。
+仅处理有权提交并授权商业训练及转许可的个人非涉密项目。执行命令前先检查来源及预计输出范围；查询部署状态优先只输出状态码、版本和验证结论，不返回网页正文。不要将第三方依赖源码、外部素材、课程原文或长日志带入工具输出和交接文件。交接只保留自写进度摘要和必要验证结果。授权不明确时停下确认，不删除版权声明、不伪造授权。详见 https://free.pirten.com/contribute 。
 
 ## 78~80 轮自动交接硬规则
 

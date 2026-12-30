@@ -291,17 +291,24 @@ function renderProviderChips() {
   }
 }
 
+function isProjectPath(path) {
+  if (path.startsWith("/") && !path.startsWith("//")) return path.length > 1
+  const windowsPath = path.replaceAll("\\", "/")
+  if (/^[a-z]:\//i.test(windowsPath)) return /[^/]/.test(windowsPath.slice(3))
+  return /^\/\/[^/?.][^/]*\/[^/]+\/[^/]/.test(windowsPath)
+}
+
 function syncAutoUI() {
   const field = document.getElementById("pirten-project")
   const toggle = document.getElementById("pirten-auto")
   const selected = parseList(document.getElementById("providers-input").value).some(id => ["pirten", "*"].includes(id.toLowerCase()))
   const active = selected && document.getElementById("pirten-guard-toggle").checked && document.getElementById("enabled-toggle").checked
   const paths = new Set(field.value.split(/\r?\n/).map(path => path.trim()).filter(Boolean))
-  const valid = paths.size > 0 && Array.from(paths).every(path => path.startsWith("/") && !/^\/+$/.test(path))
+  const valid = paths.size > 0 && Array.from(paths).every(isProjectPath)
   toggle.disabled = !toggle.checked && (!valid || !active)
   field.disabled = toggle.checked
   document.getElementById("pirten-auto-status").textContent = !active ? "请开启总开关和 Pirten 保护并选中 pirten。"
-    : !valid ? "请每行填写一个 macOS 或 Linux 项目绝对路径。"
+    : !valid ? "请每行填写一个项目绝对路径，支持 Windows 盘符、UNC 路径及 macOS、Linux 路径。"
     : toggle.checked ? `已配置 ${paths.size} 个目录，实际启动结果见 magpie log。` : "需要 Python 3.9+ 和 Codex CLI。"
 }
 
@@ -706,6 +713,9 @@ async function init() {
   })
   document.getElementById("copy-pirten-resume-btn").addEventListener("click", () => {
     copyTextWithFeedback(PIRTEN_RESUME_PROMPT, "已复制官方新会话续接开场白 ✓")
+  })
+  document.getElementById("copy-pirten-recover-btn").addEventListener("click", () => {
+    copyTextWithFeedback("请在当前项目中恢复任务，不导入旧对话。先询问我本次目标和可授权范围；不读取未经核实的 HANDOFF.md 或第三方文件。确认后只核对获授权的进度摘要、Git 状态和测试结果，不输出源码、网页原文或长日志。授权不明确时暂停，不删除版权声明。", "已复制，请在同一项目的新会话中发送")
   })
 }
 
