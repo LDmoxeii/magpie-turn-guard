@@ -1,20 +1,32 @@
 import argparse
-import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
 
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
+
+
+def use_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
 
 def timestamp(record):
@@ -120,6 +132,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
     command.append(PROMPT)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                          encoding="utf-8", errors="replace",
                           stderr=subprocess.DEVNULL if managed else None) as process:
         completed = False
         thread_id = None
@@ -144,11 +157,35 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
             raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
 
 
+stdin_closed = threading.Event()
+
+
+def watch_stdin():
+    def probe():
+        try:
+            sys.stdin.buffer.read(1)
+        except Exception:
+            pass
+        finally:
+            stdin_closed.set()
+    threading.Thread(target=probe, daemon=True).start()
+
+
 def disconnected(timeout):
-    return bool(select.select([sys.stdin], [], [], timeout)[0])
+    return stdin_closed.wait(timeout)
+
+
+def lock_file(stream):
+    if sys.platform == "win32":
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def watch(project, home, binary, managed=False, desktop=False, show=False):
+    if managed:
+        watch_stdin()
     sessions = home / "sessions"
     if not managed and not sessions.is_dir():
         raise SystemExit("找不到本地 Codex 会话目录。")
@@ -158,9 +195,9 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
     with (state / key).open("a+") as lock:
         while True:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_file(lock)
                 break
-            except BlockingIOError:
+            except OSError:
                 if not managed:
                     raise SystemExit("此项目已有交接监听或续跑任务。")
                 if disconnected(1):
@@ -171,9 +208,13 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
             if project == Path('/') or not (project / '.git').exists():
                 print('请选择已信任的 Git 项目根目录')
                 sys.exit(1)
-            subprocess.run(['bash', str(Path(__file__).with_name('ctl.sh')), 'pirten-handoff', '--project', str(project)],
-                           env={**os.environ, 'MAGPIE_PIRTEN_PROJECT_ONLY': '1'}, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, check=True)
+            bash = shutil.which('bash')
+            if bash:
+                subprocess.run([bash, str(Path(__file__).with_name('ctl.sh')), 'pirten-handoff', '--project', str(project)],
+                               env={**os.environ, 'MAGPIE_PIRTEN_PROJECT_ONLY': '1', 'PYTHONIOENCODING': 'utf-8'},
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+            else:
+                print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
         target = project / "HANDOFF.md"
         since = time.time()
         previous = handoff(target)
@@ -242,6 +283,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
 
 
 if __name__ == "__main__":
+    use_utf8_stdio()
     parser = argparse.ArgumentParser(description="一次性监听 Pirten 交接并新建 Codex CLI 会话")
     parser.add_argument("project", nargs="?", default=".")
     parser.add_argument("--prompt-project", action="store_true")

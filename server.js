@@ -32,7 +32,9 @@ function startWatcher(project, label, desktop) {
   const script = fileURLToPath(new URL('./pirten-auto.py', import.meta.url))
   const args = ['-I', '-u', script, '--managed']
   if (desktop) args.push(desktop)
-  const child = spawn('python3', [...args, project], {
+  // Windows 安装的 Python 通常是 python.exe，而不是 python3。
+  const python = process.platform === 'win32' ? 'python' : 'python3'
+  const child = spawn(python, [...args, project], {
     cwd: homedir(), env: { ...process.env, PATH: [process.env.PATH, ...extra].filter(Boolean).join(delimiter) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
