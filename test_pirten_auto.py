@@ -1,6 +1,7 @@
 import datetime
 import errno
 import os
+import queue
 import subprocess
 import sys
 import json
@@ -14,6 +15,14 @@ from unittest.mock import Mock, patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("pirten-auto.py")))
+
+
+def fake_pump(*lines):
+    def pump(process, events, stop):
+        for line in lines:
+            events.put(line)
+        events.put(None)
+    return pump
 
 
 def setUpModule():
@@ -46,12 +55,14 @@ class DesktopTests(unittest.TestCase):
 
     def test_open_same_thread_once_without_resubmitting(self):
         thread_id = "12345678-1234-1234-1234-123456789abc"
+        lines = [json.dumps({"type": kind, "thread_id": thread_id}) for kind in
+                 ("thread.started", "turn.started", "item.started", "turn.completed")]
         for show, failure in ((False, None), (True, None), (True, OSError())):
-            with patch("subprocess.Popen") as spawn, patch("subprocess.run", side_effect=failure) as opener:
+            with patch("subprocess.Popen") as spawn, patch("subprocess.run", side_effect=failure) as opener, \
+                    patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump(*lines)}):
                 process = spawn.return_value.__enter__.return_value
                 process.wait.return_value = 0
-                process.stdout = [json.dumps({"type": kind, "thread_id": thread_id}) for kind in
-                                  ("thread.started", "turn.started", "item.started", "turn.completed")]
+                process.stdout = Mock()
                 runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", "persistent", managed=True, show=show)
                 command = spawn.call_args.args[0]
                 self.assertEqual(command[command.index("--effort") + 1], "persistent")
@@ -117,10 +128,11 @@ class WindowsCompatTests(unittest.TestCase):
                 self.assertEqual(raised.exception.errno, errno.EIO)
 
     def test_launch_decodes_child_stdout_as_utf8(self):
-        with patch("subprocess.Popen") as spawn:
+        with patch("subprocess.Popen") as spawn, \
+                patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump(json.dumps({"type": "turn.completed"}))}):
             process = spawn.return_value.__enter__.return_value
             process.wait.return_value = 0
-            process.stdout = [json.dumps({"type": "turn.completed"})]
+            process.stdout = Mock()
             runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
 
@@ -147,10 +159,11 @@ class RecoveryTests(unittest.TestCase):
                               ('pirten', 'model', None), True, False, False, wait)
 
     def test_start_failure_retries_once_and_records_success(self):
-        with patch('subprocess.Popen') as spawn:
+        with patch('subprocess.Popen') as spawn, \
+                patch.dict(runner['launch'].__globals__, {'pump_stdout': fake_pump(json.dumps({'type': 'turn.completed'}))}):
             child = spawn.return_value
             proc = child.__enter__.return_value
-            proc.stdout = [json.dumps({'type': 'turn.completed'})]
+            proc.stdout = Mock()
             proc.wait.return_value = 0
             spawn.side_effect = [OSError(), child]
             self.resume()
@@ -167,13 +180,14 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(spawn.call_count, 3)
 
     def test_no_replay_after_uncertain_execution_or_old_digest(self):
-        with patch('subprocess.Popen') as spawn:
+        with patch('subprocess.Popen') as spawn, \
+                patch.dict(runner['launch'].__globals__, {'pump_stdout': fake_pump(json.dumps({'type': 'thread.started', 'thread_id': 'demo'}))}):
             self.lock.write_text(self.digest)
             self.resume()
             spawn.assert_not_called()
             self.lock.write_text('')
             proc = spawn.return_value.__enter__.return_value
-            proc.stdout = [json.dumps({'type': 'thread.started', 'thread_id': 'demo'})]
+            proc.stdout = Mock()
             proc.wait.return_value = 1
             self.resume()
             self.resume()
@@ -270,10 +284,11 @@ class StartupHandoffTests(unittest.TestCase):
             handoff_path.write_text("目标 已完成 验证 下一步 约束", encoding="utf-8")
             past = now - 5
             os.utime(handoff_path, (past, past))
-            with patch("time.sleep"), patch("subprocess.Popen") as spawn:
+            with patch("time.sleep"), patch("subprocess.Popen") as spawn, \
+                    patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump(json.dumps({"type": "turn.completed"}))}):
                 process = spawn.return_value.__enter__.return_value
                 process.wait.return_value = 0
-                process.stdout = [json.dumps({"type": "turn.completed"})]
+                process.stdout = Mock()
                 runner["watch"](project, home, "codex", managed=False)
                 self.assertTrue(spawn.called)
                 command = spawn.call_args.args[0]
@@ -296,10 +311,11 @@ class CodexBinaryTests(unittest.TestCase):
             self.assertIsNone(runner["codex_binary"]([]))
 
     def test_launch_uses_full_access_sandbox(self):
-        with patch("subprocess.Popen") as spawn:
+        with patch("subprocess.Popen") as spawn, \
+                patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump(json.dumps({"type": "turn.completed"}))}):
             process = spawn.return_value.__enter__.return_value
             process.wait.return_value = 0
-            process.stdout = [json.dumps({"type": "turn.completed"})]
+            process.stdout = Mock()
             runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
             command = spawn.call_args.args[0]
             self.assertEqual(command[command.index("--sandbox") + 1], "danger-full-access")
@@ -330,10 +346,11 @@ class RelabelledProviderTests(unittest.TestCase):
                              ("openai", "pirten/gpt-6.3-astra", "xhigh"))
 
     def test_launch_maps_relabelled_openai_to_magpie(self):
-        with patch("subprocess.Popen") as spawn:
+        with patch("subprocess.Popen") as spawn, \
+                patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump(json.dumps({"type": "turn.completed"}))}):
             process = spawn.return_value.__enter__.return_value
             process.wait.return_value = 0
-            process.stdout = [json.dumps({"type": "turn.completed"})]
+            process.stdout = Mock()
             runner["launch"]("codex", "C:/demo", "openai", "pirten/gpt-6.3-astra", "xhigh", managed=True)
             command = spawn.call_args.args[0]
             self.assertEqual(command[command.index("-c") + 1], 'model_provider="magpie"')
@@ -342,48 +359,54 @@ class RelabelledProviderTests(unittest.TestCase):
 
 class LaunchExitTests(unittest.TestCase):
     def test_launch_ends_child_that_never_closes_stdout_after_turn_completed(self):
-        class StuckStdout:
-            def __init__(self, line):
-                self.line = line
-                self.release = threading.Event()
+        def stuck_pump(process, events, stop):
+            events.put(json.dumps({"type": "turn.completed"}) + "\n")
+            stop.wait(60)
 
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                if self.line is not None:
-                    line, self.line = self.line, None
-                    return line
-                self.release.wait(60)
-                raise StopIteration
-
-        stdout = StuckStdout(json.dumps({"type": "turn.completed"}) + "\n")
         stop = Mock()
         with patch("subprocess.Popen") as spawn, \
-                patch.dict(runner["launch"].__globals__, {"EXIT_GRACE": 0.3, "stop_process": stop}):
+                patch.dict(runner["launch"].__globals__,
+                           {"EXIT_GRACE": 0.3, "stop_process": stop, "pump_stdout": stuck_pump}):
             process = spawn.return_value.__enter__.return_value
             process.poll.return_value = None
             process.wait.side_effect = subprocess.TimeoutExpired("codex", 1)
-            process.stdout = stdout
+            process.stdout = Mock()
             started = time.time()
             runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
             self.assertLess(time.time() - started, 10)
             stop.assert_called_once_with(process)
-            stdout.release.set()
 
     def test_launch_treats_completed_turn_as_finished_even_if_child_exits_nonzero(self):
-        with patch("subprocess.Popen") as spawn:
+        with patch("subprocess.Popen") as spawn, \
+                patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump(json.dumps({"type": "turn.completed"}))}):
             process = spawn.return_value.__enter__.return_value
             process.wait.return_value = 1
-            process.stdout = [json.dumps({"type": "turn.completed"})]
+            process.stdout = Mock()
             runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
 
     def test_launch_fails_without_turn_completed(self):
-        with patch("subprocess.Popen") as spawn:
+        with patch("subprocess.Popen") as spawn, \
+                patch.dict(runner["launch"].__globals__, {"pump_stdout": fake_pump("not json\n")}):
             process = spawn.return_value.__enter__.return_value
-            process.stdout = ["not json\n"]
+            process.stdout = Mock()
             with self.assertRaises(SystemExit):
                 runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
+
+    def test_pump_stdout_exits_while_child_keeps_pipe_open(self):
+        script = "import json, time; print(json.dumps({'type': 'turn.completed'}), flush=True); time.sleep(30)"
+        process = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        self.addCleanup(lambda: runner["stop_process"](process))
+        events = queue.Queue()
+        stop = threading.Event()
+        reader = threading.Thread(target=runner["pump_stdout"], args=(process, events, stop), daemon=True)
+        reader.start()
+        line = events.get(timeout=10)
+        self.assertEqual(json.loads(line)["type"], "turn.completed")
+        stop.set()
+        reader.join(timeout=3)
+        self.assertFalse(reader.is_alive())
+        process.stdout.close()
 
     def test_stop_process_terminates_running_child(self):
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],

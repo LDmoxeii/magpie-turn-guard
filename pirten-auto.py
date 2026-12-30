@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import errno
 import hashlib
 import json
@@ -167,6 +168,58 @@ class LaunchFailed(OSError):
     """Popen failed before the CLI could accept a task."""
 
 
+def pump_stdout(process, events, stop):
+    fd = process.stdout.fileno()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    pending = ""
+
+    def feed(text):
+        nonlocal pending
+        pending += text
+        while "\n" in pending:
+            line, pending = pending.split("\n", 1)
+            events.put(line.rstrip("\r"))
+
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.PeekNamedPipe.argtypes = [
+                wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+            ]
+            kernel32.PeekNamedPipe.restype = wintypes.BOOL
+            handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+            while not stop.is_set():
+                available = wintypes.DWORD(0)
+                if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                    break
+                if not available.value:
+                    stop.wait(0.2)
+                    continue
+                chunk = os.read(fd, min(available.value, 65536))
+                if not chunk:
+                    break
+                feed(decoder.decode(chunk))
+        else:
+            while not stop.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready:
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                feed(decoder.decode(chunk))
+        feed(decoder.decode(b"", final=True))
+        if pending:
+            events.put(pending)
+    except (OSError, ValueError):
+        pass
+    finally:
+        events.put(None)
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False):
     if provider == "openai" and isinstance(model, str) and model.startswith("pirten/"):
         provider = "magpie"
@@ -185,60 +238,62 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         raise LaunchFailed("Codex 进程未能启动。") from exc
     with child as process:
         events = queue.Queue()
-
-        def pump():
-            for raw in process.stdout:
-                events.put(raw)
-            events.put(None)
-
-        reader = threading.Thread(target=pump, daemon=True)
+        stop = threading.Event()
+        reader = threading.Thread(target=pump_stdout, args=(process, events, stop), daemon=True)
         reader.start()
         completed = False
         completed_at = 0.0
         thread_id = None
-        while True:
-            try:
-                line = events.get(timeout=POLL_INTERVAL)
-            except queue.Empty:
-                if completed and time.time() - completed_at >= EXIT_GRACE:
-                    break
-                if process.poll() is None:
-                    continue
-                reader.join(timeout=1.0)
+        try:
+            while True:
                 try:
-                    line = events.get_nowait()
+                    line = events.get(timeout=POLL_INTERVAL)
                 except queue.Empty:
+                    if completed and time.time() - completed_at >= EXIT_GRACE:
+                        break
+                    if process.poll() is None:
+                        continue
+                    reader.join(timeout=1.0)
+                    try:
+                        line = events.get_nowait()
+                    except queue.Empty:
+                        break
+                if line is None:
                     break
-            if line is None:
-                break
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event.get("type") == "thread.started" and not thread_id:
-                thread_id = event.get("thread_id")
-                print("新会话", thread_id, flush=True)
-            elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
-                show = False
-                show_thread(thread_id)
-            elif event.get("type") == "item.completed":
-                item = event.get("item", {})
-                if not managed and item.get("type") == "agent_message":
-                    print(item.get("text", ""), flush=True)
-            if event.get("type") == "turn.completed":
-                completed = True
-                completed_at = time.time()
-        if completed:
-            try:
-                process.wait(timeout=max(1.0, EXIT_GRACE - (time.time() - completed_at)))
-            except subprocess.TimeoutExpired:
-                pass
-            if process.poll() is None:
-                print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("type") == "thread.started" and not thread_id:
+                    thread_id = event.get("thread_id")
+                    print("新会话", thread_id, flush=True)
+                elif show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
+                    show = False
+                    show_thread(thread_id)
+                elif event.get("type") == "item.completed":
+                    item = event.get("item", {})
+                    if not managed and item.get("type") == "agent_message":
+                        print(item.get("text", ""), flush=True)
+                if event.get("type") == "turn.completed":
+                    completed = True
+                    completed_at = time.time()
+            if completed:
+                try:
+                    process.wait(timeout=max(1.0, EXIT_GRACE - (time.time() - completed_at)))
+                except subprocess.TimeoutExpired:
+                    pass
+                if process.poll() is None:
+                    print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
+                    stop_process(process)
+            else:
                 stop_process(process)
-        else:
-            stop_process(process)
-            raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
+                raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
+        finally:
+            stop.set()
+            reader.join(timeout=2.0)
+            if not reader.is_alive():
+                process.stdout.close()
+            process.stdout = None
 
 
 def watch_stdin():
