@@ -6,6 +6,7 @@ import sys
 import json
 import runpy
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -302,3 +303,91 @@ class CodexBinaryTests(unittest.TestCase):
             runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
             command = spawn.call_args.args[0]
             self.assertEqual(command[command.index("--sandbox") + 1], "danger-full-access")
+
+
+class RelabelledProviderTests(unittest.TestCase):
+    def test_route_accepts_openai_provider_only_for_pirten_models(self):
+        self.assertTrue(runner["route"]("openai", "pirten/gpt-6.3-astra"))
+        self.assertFalse(runner["route"]("openai", "gpt-5.1-codex"))
+
+    def test_completed_session_accepts_relabelled_openai_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = project / "rollout.jsonl"
+            records = []
+
+            def add(kind, **payload):
+                records.append(json.dumps(dict(type=kind, payload=payload,
+                                               timestamp=f"1970-01-01T00:00:0{len(records)}Z")))
+
+            add("session_meta", cwd=directory, source="exec", model_provider="openai")
+            add("event_msg", type="task_started", turn_id="t1")
+            add("turn_context", cwd=directory, model="pirten/gpt-6.3-astra", effort="xhigh", turn_id="t1")
+            add("event_msg", type="task_complete", turn_id="t1",
+                last_agent_message="交接已写入 HANDOFF.md。请新开会话，阅读 HANDOFF.md 继续执行。")
+            path.write_text("\n".join(records) + "\n")
+            self.assertEqual(runner["completed_session"](path, project, 2.5),
+                             ("openai", "pirten/gpt-6.3-astra", "xhigh"))
+
+    def test_launch_maps_relabelled_openai_to_magpie(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "C:/demo", "openai", "pirten/gpt-6.3-astra", "xhigh", managed=True)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[command.index("-c") + 1], 'model_provider="magpie"')
+            self.assertEqual(command[command.index("--model") + 1], "pirten/gpt-6.3-astra")
+
+
+class LaunchExitTests(unittest.TestCase):
+    def test_launch_ends_child_that_never_closes_stdout_after_turn_completed(self):
+        class StuckStdout:
+            def __init__(self, line):
+                self.line = line
+                self.release = threading.Event()
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self.line is not None:
+                    line, self.line = self.line, None
+                    return line
+                self.release.wait(60)
+                raise StopIteration
+
+        stdout = StuckStdout(json.dumps({"type": "turn.completed"}) + "\n")
+        stop = Mock()
+        with patch("subprocess.Popen") as spawn, \
+                patch.dict(runner["launch"].__globals__, {"EXIT_GRACE": 0.3, "stop_process": stop}):
+            process = spawn.return_value.__enter__.return_value
+            process.poll.return_value = None
+            process.wait.side_effect = subprocess.TimeoutExpired("codex", 1)
+            process.stdout = stdout
+            started = time.time()
+            runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
+            self.assertLess(time.time() - started, 10)
+            stop.assert_called_once_with(process)
+            stdout.release.set()
+
+    def test_launch_treats_completed_turn_as_finished_even_if_child_exits_nonzero(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 1
+            process.stdout = [json.dumps({"type": "turn.completed"})]
+            runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
+
+    def test_launch_fails_without_turn_completed(self):
+        with patch("subprocess.Popen") as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.stdout = ["not json\n"]
+            with self.assertRaises(SystemExit):
+                runner["launch"]("codex", "C:/demo", "magpie", "pirten/model", managed=True)
+
+    def test_stop_process_terminates_running_child(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        runner["stop_process"](process)
+        self.assertIsNotNone(process.poll())
