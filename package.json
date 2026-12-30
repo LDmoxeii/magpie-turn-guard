@@ -13,6 +13,8 @@
     "ctl.sh",
     "pirten-auto.py",
     "pirten_risk.py",
+    "pirten_worker.py",
+    "pirten_desktop.py",
     "pirten-budget-hook.mjs",
     "server.js",
     "manual.html",

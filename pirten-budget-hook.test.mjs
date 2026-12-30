@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { handle, lastInputTokens, stageFor, stateFile, thresholds, transcriptTurns } from "./pirten-budget-hook.mjs";
 
 function workspace(t) {
@@ -26,6 +28,31 @@ function transcript(dir, tokens, extraLines = []) {
 function envFor(dir, overrides = {}) {
   return { PIRTEN_BUDGET_STATE_DIR: join(dir, "state"), ...overrides };
 }
+
+test('interactive mode scopes the real budget hook to the current Pirten turn, never exec or GM', t => {
+  const dir = workspace(t);
+  const script = fileURLToPath(new URL('./pirten-budget-hook.mjs', import.meta.url));
+  function invoke(source, model, tokens, event = 'PreToolUse', provider = 'codey_router') {
+    const file = transcript(dir, tokens);
+    const rows = readFileSync(file, 'utf8').split('\n');
+    rows[0] = JSON.stringify({ type: 'session_meta', payload: { id: 'demo', source, model_provider: provider } });
+    rows.splice(1, 0, JSON.stringify({ type: 'turn_context', payload: { turn_id: 'turn', model: 'route-test/pirten/m' } }));
+    writeFileSync(file, rows.join('\n'));
+    const input = { session_id: 'demo', turn_id: 'turn', hook_event_name: event, transcript_path: file, model };
+    const child = spawnSync(process.execPath, [script, '--interactive'], {
+      input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, ...envFor(dir) },
+    });
+    assert.equal(child.status, 0);
+    assert.equal(child.stderr, '');
+    return child.stdout && JSON.parse(child.stdout);
+  }
+  assert.equal(invoke('vscode', 'route-test/other/m', 243000), '');
+  assert.equal(invoke('exec', 'pirten/m', 243000), '');
+  assert.equal(invoke('appServer', 'route-test/pirten/m', 185000).hookSpecificOutput.hookEventName, 'PreToolUse');
+  assert.equal(invoke('vscode', 'pirten/m', 220000).hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(invoke('vscode', undefined, 243000, 'Stop').decision, 'block');
+  assert.equal(invoke('cli', 'm', 180000, 'PreCompact', 'pirten').continue, false);
+});
 
 test("lastInputTokens reads the latest token_count and falls back to token_usage_record", (t) => {
   const dir = workspace(t);

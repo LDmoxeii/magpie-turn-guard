@@ -16,7 +16,9 @@ from urllib.parse import quote, urlencode
 
 # Magpie starts this file with python -I, without the script directory on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pirten_risk import Breaker, Paused, error_reason, gateway_logs
+from pirten_risk import Breaker, Paused, SESSION, error_reason, gateway_logs
+import pirten_worker as workers
+import pirten_desktop
 
 if sys.platform == "win32":
     import msvcrt
@@ -143,13 +145,24 @@ def in_project(meta, project):
     return meta.get("cwd") == str(project) or (isinstance(roots, list) and str(project) in roots)
 
 
-def completed_session(path, project, modified):
+def handoff_message(message):
+    return ('HANDOFF.md' in message and ('持续任务：HANDOFF' in message or
+            (('新开' in message or '新会话' in message) and ('继续执行' in message or '接续' in message))))
+
+
+def completed_session(path, project, modified, state=None, scope=None):
     with path.open("rb") as stream:
         first = json.loads(stream.readline())
         if first.get("type") != "session_meta":
             return None
         meta = first["payload"]
         if not in_project(meta, project) or meta.get("source") not in ("cli", "vscode", "exec", "appServer"):
+            return None
+        if scope:
+            if (meta.get('id') != scope['thread_id'] or meta.get('cwd') != str(project)
+                    or meta.get('source') != 'exec' or meta.get('model_provider') not in ('magpie', 'openai')):
+                return None
+        elif state and workers.scoped_session(state, meta.get('id')):
             return None
         provider = meta.get("model_provider")
         if provider not in ("pirten", "magpie", "codey_router", "openai"):
@@ -166,12 +179,12 @@ def completed_session(path, project, modified):
                 if not active or data.get("turn_id") != active:
                     continue
                 if (data.get("cwd") != cwd or not route(provider, data.get("model"))
-                        or (model and model != data["model"])):
+                        or (scope and data['model'] != scope['model']) or (model and model != data['model'])):
                     active = None
                     continue
                 model = data["model"]
                 level = data.get("effort")
-                if level in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
+                if level in workers.EFFORTS:
                     effort = level
                 context_ready = True
                 continue
@@ -191,10 +204,7 @@ def completed_session(path, project, modified):
                 active = None
                 message = data.get("last_agent_message") or ""
                 if (context_ready and model and started <= modified <= timestamp(record)
-                        and "HANDOFF.md" in message
-                        and ("持续任务：HANDOFF" in message
-                             or (("新开" in message or "新会话" in message)
-                                 and ("继续执行" in message or "接续" in message)))):
+                        and handoff_message(message)):
                     result = (provider, model, effort)
         return result
 
@@ -319,12 +329,18 @@ def pump_stdout(process, events, stop):
         events.put(None)
 
 
+def write_prompt(stream, prompt, events):
+    # A CLI stuck before reading a long task must not block timeout or risk checks.
+    try:
+        with stream:
+            stream.buffer.write(prompt.encode('utf-8'))
+    except OSError as exc:
+        events.put(exc)
+
+
 def budget_hook_args():
-    hook = Path(__file__).with_name("pirten-budget-hook.mjs")
-    if not hook.is_file():
-        return []
-    script = str(hook.resolve()).replace("\\", "/")
-    entry = "{type=\"command\",command='node \"" + script + "\"',timeout=15}"
+    command = pirten_desktop.hook_command()
+    entry = '{type="command",command=' + json.dumps(command, ensure_ascii=False) + ',timeout=15}'
     return [
         "-c", "hooks.PreToolUse=[{matcher=\"*\",hooks=[" + entry + "]}]",
         "-c", "hooks.Stop=[{hooks=[" + entry + "]}]",
@@ -332,17 +348,38 @@ def budget_hook_args():
     ]
 
 
+def pending_handoff(worker, message):
+    # The CLI may omit the final agent_message item. The rollout remains the
+    # authority; this flag only reserves the project for the existing watcher.
+    target = Path(worker.scope['handoff_dir']) / 'HANDOFF.md'
+    try:
+        current = handoff(target)
+    except (FileNotFoundError, UnicodeError):
+        return False
+    if not current:
+        return False
+    sessions = worker.state.parent / 'sessions'
+    path = next(sessions.glob(f'*/*/*/rollout-*-{worker.thread_id}.jsonl'), None)
+    if path:
+        try:
+            scope = dict(worker.scope, thread_id=worker.thread_id)
+            return completed_session(path, Path(scope['project']), current[0], worker.state, scope) is not None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    return handoff_message(message or '')
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None,
-           prompt=PROMPT, breaker=None):
+           prompt=PROMPT, breaker=None, worker=None):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
     elif provider == "openai" and isinstance(model, str) and model.startswith("pirten/"):
         provider = "magpie"
+    if worker:
+        worker.scope.update(model=model, effort=effort)
     hooks = budget_hook_args()
-    command = [binary, "exec"]
-    if hooks:
-        command.append("--dangerously-bypass-hook-trust")
-    command += ["--cd", str(project), "--sandbox", "danger-full-access",
+    command = [binary, "exec", "--dangerously-bypass-hook-trust"]
+    command += ["--cd", str(project), "--sandbox", "workspace-write" if worker else "danger-full-access",
                 "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                 "--model", model, "--json"]
     for directory in extra_dirs or ():
@@ -350,15 +387,24 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
     if effort:
         command.extend(["--effort", effort])
     command.extend(hooks)
-    command.append(prompt)
+    if worker:
+        # Replace configured writable roots as well as ignoring old rollout roots.
+        command.extend(['-c', 'sandbox_workspace_write.writable_roots=[]', '-'])
+    else:
+        command.append(prompt)
     if breaker:
         breaker.begin_worker(via_gateway=provider == 'magpie')
         if managed and disconnected(0):
+            if worker:
+                worker.interrupted()
             return
-    print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
-                          encoding="utf-8", errors="replace",
-                          stderr=subprocess.DEVNULL if managed else None) as process:
+    if not worker or not worker.first:
+        print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
+    with subprocess.Popen(command, cwd=project if worker else None,
+                          env=workers.environment(str(project)) if worker else None,
+                          stdin=subprocess.PIPE if worker else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                          stderr=subprocess.DEVNULL if managed or worker else None) as process:
         events = queue.Queue()
         stop = threading.Event()
         reader = threading.Thread(target=pump_stdout, args=(process, events, stop), daemon=True)
@@ -367,12 +413,21 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         completed_at = 0.0
         thread_id = None
         failure = None
+        final_message = None
+        deadline = time.monotonic() + 60
         try:
+            if worker:
+                writer = threading.Thread(target=write_prompt, args=(process.stdin, prompt, events), daemon=True)
+                writer.start()
             while True:
+                if worker and not thread_id and time.monotonic() >= deadline:
+                    raise TimeoutError('等待 thread.started 超时')
                 if breaker:
                     breaker.check()
                     if managed and disconnected(0):
                         stop_process(process)
+                        if worker:
+                            worker.interrupted()
                         return
                 try:
                     line = events.get(timeout=POLL_INTERVAL)
@@ -388,6 +443,8 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                         break
                 if line is None:
                     break
+                if isinstance(line, OSError):
+                    raise line
                 try:
                     event = json.loads(line)
                 except ValueError:
@@ -396,29 +453,39 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                     continue
                 if event.get("type") == "thread.started" and not thread_id:
                     thread_id = event.get("thread_id")
+                    if worker and (not isinstance(thread_id, str) or not SESSION.fullmatch(thread_id)):
+                        worker.failure = 'invalid_thread_id'
+                        breaker.trip('worker')
                     if breaker:
                         breaker.identify(thread_id)
-                    print("新会话", thread_id, flush=True)
+                    if worker:
+                        worker.started(thread_id)
+                    if not worker or not worker.first:
+                        print("新会话", thread_id, flush=True)
                 elif event.get('type') in ('turn.failed', 'error'):
                     detail = event.get('error') or event
                     if isinstance(detail, dict):
                         detail = ' '.join(str(detail.get(k, '')) for k in ('code', 'type', 'message'))
                     failure = error_reason(str(detail)) or failure
                     if breaker and (event['type'] == 'turn.failed' or failure in ('policy', 'access', 'quota')):
+                        if worker:
+                            worker.failure = failure or 'turn_failed'
                         breaker.trip(failure or 'worker', thread_id)
                 if show and thread_id and event.get("type") in ("turn.started", "item.started", "item.completed", "turn.completed"):
                     show = False
                     show_thread(thread_id)
                 if event.get("type") == "item.completed":
                     item = event.get("item", {})
-                    if not managed and item.get("type") == "agent_message":
-                        print(item.get("text", ""), flush=True)
+                    if item.get('type') == 'agent_message':
+                        final_message = item.get('text', '')
+                        if not managed and not worker:
+                            print(final_message, flush=True)
                 elif event.get("type") == "turn.completed":
                     completed = True
                     completed_at = time.time()
             if breaker:
                 breaker.check()
-            if completed:
+            if completed and (not worker or thread_id):
                 while process.poll() is None and time.time() - completed_at < EXIT_GRACE:
                     if breaker:
                         breaker.check()
@@ -430,21 +497,28 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                     except subprocess.TimeoutExpired:
                         continue
                 if process.poll() is None:
-                    print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
+                    if not worker or not worker.first:
+                        print("Codex 已发出 turn.completed 但进程未退出，正在结束它。", flush=True)
                     stop_process(process)
             else:
+                if worker:
+                    worker.failure = failure or ('missing_completion' if thread_id else 'missing_thread_id')
                 if breaker:
                     breaker.trip(failure or 'worker', thread_id)
                 stop_process(process)
                 raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
             if breaker:
                 breaker.check()
+            if worker:
+                worker.save('finished', handoff_pending=pending_handoff(worker, final_message))
         except (Paused, OSError):
             stop_process(process)
             raise
         finally:
             stop.set()
             reader.join(timeout=2.0)
+            if worker:
+                writer.join(timeout=2.0)
             close = getattr(process.stdout, "close", None)
             if close and not reader.is_alive():
                 close()
@@ -477,7 +551,7 @@ def lock_file(stream):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def handoff_target(project, sessions):
+def handoff_target(project, sessions, state=None):
     target = project / "HANDOFF.md"
     if target.exists():
         return target
@@ -486,6 +560,8 @@ def handoff_target(project, sessions):
             with path.open("rb") as stream:
                 first = json.loads(stream.readline())
             meta = first.get("payload") or {}
+            if state and workers.scoped_session(state, meta.get('id')):
+                continue
             roots = meta.get("runtime_workspace_roots")
             if meta.get("cwd") == str(project) and isinstance(roots, list) and str(project) in roots:
                 for root in roots:
@@ -530,6 +606,28 @@ def touched_since(path, modified):
     return True
 
 
+def run_worker(binary, project, provider, model, effort, *, breaker, worker, **options):
+    try:
+        try:
+            if worker:
+                for available, reason in ((binary, 'codex_missing'), (shutil.which('node'), 'node_missing'),
+                                          (Path(__file__).with_name('pirten-budget-hook.mjs').is_file(), 'hook_missing'),
+                                          (all(Path(d).is_dir() for d in worker.scope['extra_dirs']), 'workspace_missing')):
+                    if not available:
+                        worker.failure = reason
+                        breaker.trip('worker')
+                worker.save('starting')
+            launch(binary, project, provider, model, effort, breaker=breaker, worker=worker, **options)
+        except (SystemExit, OSError, ValueError, subprocess.SubprocessError) as exc:
+            if worker:
+                worker.failure = 'start_timeout' if isinstance(exc, TimeoutError) else 'launch_failed'
+            breaker.trip('worker', worker and worker.thread_id)
+    except Paused as exc:
+        if worker:
+            worker.save('failed', reason=worker.failure, message=str(exc))
+        raise
+
+
 def watch(project, home, binary, managed=False, desktop=False, show=False, breaker=None):
     if managed:
         watch_stdin()
@@ -540,7 +638,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, break
     state.mkdir(mode=0o700, exist_ok=True)
     breaker = breaker or Breaker(state)
     breaker.check()
-    key = hashlib.sha256(os.fsencode(project)).hexdigest()
+    key = workers.project_key(project)
     with (state / key).open("a+") as lock:
         while True:
             try:
@@ -566,8 +664,7 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, break
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             else:
                 print('未找到 bash，跳过写入项目交接规则；请手动为项目配置 Pirten 交接规则。', flush=True)
-        target = handoff_target(project, sessions)
-        previous = None
+        previous = legacy_target = None
         print("已开始监听 Pirten 交接。" if managed else "等待本项目下一次 Pirten 交接，Ctrl+C 取消。", flush=True)
         while True:
             if managed:
@@ -576,64 +673,84 @@ def watch(project, home, binary, managed=False, desktop=False, show=False, break
             else:
                 time.sleep(2)
             breaker.check()
-            try:
-                current = handoff(target)
-            except (FileNotFoundError, UnicodeError):
-                continue
-            if not current or (previous and previous[1] == current[1]):
-                continue
-            modified, digest = current
-            if modified <= breaker.after:
-                previous = current
-                continue
-            candidates = []
-            for path in sessions.glob("*/*/*/rollout-*.jsonl"):
-                try:
-                    if path.is_symlink() or not touched_since(path, modified):
-                        continue
-                    candidate = completed_session(path, project, modified)
-                    if candidate:
-                        candidates.append((candidate, path))
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            with workers.execution_lease(state, project, lock_file) as acquired:
+                if not acquired:
                     continue
-            if len(candidates) > 1:
-                raise SystemExit("多个会话同时交接，请核对 HANDOFF.md 后手动续接。")
-            if not candidates:
-                if time.time() - modified > 300:
-                    previous = current
-                    print("未匹配到有效的 Pirten 完成事件，继续等待下一份交接。", flush=True)
-                continue
-            breaker.check()
-            if handoff(target) != current or (managed and disconnected(0)):
-                continue
-            lock.seek(0)
-            if lock.read().strip() == digest:
-                previous = current
-                continue
-            lock.seek(0)
-            lock.truncate()
-            lock.write(digest)
-            lock.flush()
-            os.fsync(lock.fileno())
-            candidate, source = candidates[0]
-            base = PROMPT if target == project / "HANDOFF.md" else PROMPT_ELSEWHERE
-            prompt = resume_prompt(target, base, last_reply(source))
-            previous = current
-            try:
-                if desktop:
-                    breaker.check()
-                    if managed and disconnected(0):
-                        return
-                    open_desktop(project, candidate[1], prompt)
+                record = workers.receipt(state, project)
+                if workers.pending(record, state, project, breaker.after):
+                    scope = record
+                    target = Path(scope['handoff_dir']) / 'HANDOFF.md'
                 else:
-                    launch(binary, project, *candidate, managed=managed, show=show, breaker=breaker,
-                           extra_dirs=workspace_roots(source, project), prompt=prompt)
-            except (SystemExit, OSError, subprocess.SubprocessError):
-                breaker.trip('worker')
-            if not managed or disconnected(0):
-                return
-            if not desktop:
-                print('续跑结束，继续等待新交接。', flush=True)
+                    scope = None
+                    if legacy_target is None:
+                        legacy_target = handoff_target(project, sessions, state)
+                    target = legacy_target
+                try:
+                    current = handoff(target)
+                except (FileNotFoundError, UnicodeError):
+                    continue
+                if not current:
+                    if scope:
+                        workers.finish_claim(state, project, scope)
+                    continue
+                modified, digest = current
+                identity = (target, digest, scope and scope['thread_id'])
+                if identity == previous or modified <= breaker.after:
+                    continue
+                candidates = []
+                for path in sessions.glob('*/*/*/rollout-*.jsonl'):
+                    try:
+                        if path.is_symlink() or not touched_since(path, modified):
+                            continue
+                        candidate = completed_session(path, project, modified, state, scope)
+                        if candidate:
+                            candidates.append((candidate, path))
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                if len(candidates) > 1:
+                    raise SystemExit('多个会话同时交接，请核对 HANDOFF.md 后手动续接。')
+                if not candidates:
+                    if time.time() - modified > 300:
+                        if scope:
+                            workers.finish_claim(state, project, scope)
+                        previous = identity
+                        print('未匹配到有效的 Pirten 完成事件，继续等待下一份交接。', flush=True)
+                    continue
+                breaker.check()
+                if handoff(target) != current or (managed and disconnected(0)):
+                    continue
+                lock.seek(0)
+                previous = identity
+                if lock.read().strip() == digest:
+                    if scope:
+                        workers.finish_claim(state, project, scope)
+                    continue
+                lock.seek(0)
+                lock.truncate()
+                lock.write(digest)
+                lock.flush()
+                os.fsync(lock.fileno())
+                candidate, source = candidates[0]
+                base = PROMPT if target == project / 'HANDOFF.md' else PROMPT_ELSEWHERE
+                prompt = resume_prompt(target, base, last_reply(source))
+                if scope:
+                    prompt = f'本场交接文件：{target}\n\n{prompt}'
+                try:
+                    if desktop and not scope:
+                        breaker.check()
+                        if managed and disconnected(0):
+                            return
+                        open_desktop(project, candidate[1], prompt)
+                    else:
+                        run_worker(binary, project, *candidate, managed=managed, show=show, breaker=breaker,
+                                   extra_dirs=scope['extra_dirs'] if scope else workspace_roots(source, project),
+                                   prompt=prompt, worker=workers.Worker(state, scope) if scope else None)
+                except (SystemExit, OSError, subprocess.SubprocessError):
+                    breaker.trip('worker')
+                if not managed or disconnected(0):
+                    return
+                if scope or not desktop:
+                    print('续跑结束，继续等待新交接。', flush=True)
 
 
 def codex_candidates():
@@ -658,20 +775,92 @@ def codex_binary(candidates=None):
     return candidates[0] if candidates else None
 
 
+def dispatch(scope, prompt, breaker):
+    state = breaker.pause.parent
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    breaker.monitor(*gateway_logs())
+    project = Path(scope['project'])
+    with workers.execution_lease(state, project, lock_file) as acquired:
+        last = workers.receipt(state, project)
+        if not acquired:
+            return {'status': 'error', 'reason': 'busy', 'message': '项目正在检查交接或运行，请查状态，勿重发'}
+        if last and scope['request_id'] and scope['request_id'] == last['request_id']:
+            return dict(last, status='error', reason='duplicate', message='已有同一请求的派发记录，未重复启动')
+        if workers.pending(last, state, project, breaker.after):
+            return dict(last, status='error', reason='handoff_pending', message='已有待领取交接，未重复启动')
+        if last and last['status'] in ('starting', 'started') and workers.receipt_path(state, project).stat().st_mtime > breaker.after:
+            # Without a lease holder the previous supervisor exited unexpectedly.
+            breaker.trip('worker', last['thread_id'])
+        worker = workers.Worker(state, scope, first=True)
+        provider = 'codey_router' if scope['model'].startswith('route-') else 'magpie'
+        try:
+            run_worker(codex_binary(), project, provider, scope['model'], scope['effort'], breaker=breaker,
+                       worker=worker, extra_dirs=scope['extra_dirs'], prompt=prompt)
+        except Paused:
+            if not worker.acknowledged:
+                return workers.receipt(state, project)
+        return None  # thread.started already sent the only response.
+
+
+def worker_command(args, breaker):
+    try:
+        if args.managed or args.prompt_project or args.project is not None:
+            raise ValueError('派发和查询不能混用监听参数')
+        if args.worker_status is not None:
+            project = workers.directory(args.worker_status, 'project')
+            result = workers.receipt(breaker.pause.parent, project) or {'status': 'unknown'}
+        else:
+            payload = sys.stdin.buffer.read()
+            scope, prompt = workers.request(json.loads(payload))
+            if args.dispatch_child:
+                result = dispatch(scope, prompt, breaker)
+            else:
+                breaker.check()
+                result = workers.background(Path(__file__).resolve(), payload, scope['project'])
+    except Paused as exc:
+        result = {'status': 'failed', 'reason': 'paused', 'message': str(exc)}
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        result = {'status': 'error', 'reason': 'invalid_request' if isinstance(exc, ValueError) else 'io_error',
+                  'message': str(exc)}
+    if result is None:
+        return 0
+    workers.reply(result)
+    if result['status'] == 'failed':
+        return 3
+    return 2 if result['status'] in ('error', 'unknown', 'interrupted') else 0
+
+
 if __name__ == "__main__":
     use_utf8_stdio()
     parser = argparse.ArgumentParser(description="一次性监听 Pirten 交接并新建 Codex CLI 会话")
-    parser.add_argument("project", nargs="?", default=".")
+    parser.add_argument("project", nargs="?")
     parser.add_argument("--prompt-project", action="store_true")
     parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--desktop", action="store_true", help="在 macOS 打开 Codex 新对话草稿，确认后发送")
     mode.add_argument("--show-thread", action="store_true", help="自动续跑并在 macOS 打开同一会话")
+    mode.add_argument('--desktop-budget', choices=['install', 'check', 'remove'], help='管理指定项目的交互式 Pirten 预算 Hook')
+    mode.add_argument('--dispatch', action='store_true', help='从标准输入读取 JSON，首次派发独立 Pirten Worker')
+    mode.add_argument('--dispatch-child', action='store_true', help=argparse.SUPPRESS)
+    mode.add_argument('--worker-status', metavar='PROJECT', help='查询项目最近一次派发或其接续的回执')
     mode.add_argument('--risk-status', action='store_true', help='只读查看本机 Pirten 自动交接暂停原因')
     mode.add_argument('--risk-reset', action='store_true', help='人工核对后解除暂停，不重发旧交接')
     args = parser.parse_args()
+    if args.desktop_budget:
+        if args.managed or args.prompt_project or not args.project:
+            parser.error('请单独指定 --desktop-budget 操作和项目绝对路径')
+        try:
+            if not pirten_desktop.configure(args.desktop_budget, args.project):
+                sys.exit('未完整配置本插件的项目预算 Hook。')
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print('已移除本插件的项目预算 Hook。' if args.desktop_budget == 'remove' else
+              '项目预算 Hook 已配置；请检查客户端信任和启用状态后新开会话。')
+        sys.exit(0)
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     breaker = Breaker(home / 'magpie-turn-guard')
+    if args.dispatch or args.dispatch_child or args.worker_status is not None:
+        sys.exit(worker_command(args, breaker))
     if args.risk_status or args.risk_reset:
         if args.managed or args.prompt_project:
             parser.error('请在独立终端管理暂停状态')
@@ -679,7 +868,7 @@ if __name__ == "__main__":
         if args.risk_reset and breaker.reset():
             print('已解除暂停。重新开启交接监听后，只接受此后新写的交接。')
         sys.exit(0)
-    directory = input("请输入需要续跑的项目根目录：").strip() if args.prompt_project else args.project
+    directory = input("请输入需要续跑的项目根目录：").strip() if args.prompt_project else args.project or '.'
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
         parser.error("项目目录无效")

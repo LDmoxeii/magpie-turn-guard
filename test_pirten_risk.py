@@ -272,11 +272,13 @@ class RiskTests(unittest.TestCase):
         (project / '.git').mkdir(parents=True)
         day = self.home / 'sessions/2026/01/01'
         day.mkdir(parents=True)
-        (day / 'rollout-demo.jsonl').touch()
         target = project / 'HANDOFF.md'
         target.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
+        # The mocked completion must be at least as new as the handoff; an
+        # older empty rollout is correctly skipped by touched_since().
+        (day / 'rollout-demo.jsonl').touch()
         fail = Mock(side_effect=OSError('synthetic'))
-        with patch.dict(self.cli, {'watch_stdin': Mock(), 'disconnected': Mock(return_value=False),
+        with patch.dict(self.cli, {'watch_stdin': Mock(), 'disconnected': Mock(side_effect=[False, False, False]),
                                    'launch': fail, 'completed_session': Mock(return_value=('magpie','pirten/m',None))}), \
                 patch('shutil.which', return_value=None), self.assertRaises(Paused):
             RUN['watch'](project, self.home, 'synthetic', managed=True, breaker=self.guard)

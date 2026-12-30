@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Token-accurate context budget warnings for `codex exec` sessions started by pirten-auto.py.
-// Wired in through `-c hooks.*=` overrides; reads the session transcript (rollout jsonl) for the
+// Shared budget policy for automatic exec and opt-in interactive Pirten sessions.
+// Reads the session transcript (rollout jsonl) for the
 // latest model input token count and talks to the model through hookSpecificOutput.additionalContext.
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -223,6 +223,31 @@ export function handle(input, env = process.env) {
   return output;
 }
 
+// Project hooks are additive: exec already has its own injection. Check the
+// active model, not the first turn's model or a project-wide provider setting.
+export function interactivePirten(input) {
+  if (!input?.transcript_path || input.agent_id) return false;
+  const text = readFileSync(input.transcript_path, 'utf8');
+  const first = JSON.parse(text.split('\n', 1)[0]);
+  const meta = first.payload;
+  if (first.type !== 'session_meta' || !['vscode', 'appServer', 'cli'].includes(meta?.source) ||
+      meta.id !== input.session_id) return false;
+  let model = input.model;
+  if (!model && input.turn_id) {
+    for (const line of text.split('\n').reverse()) {
+      if (!line.includes('"turn_context"')) continue;
+      const record = JSON.parse(line);
+      if (record.type === 'turn_context' && record.payload?.turn_id === input.turn_id) {
+        model = record.payload.model;
+        break;
+      }
+    }
+  }
+  if (typeof model !== 'string') return false;
+  return /^(?:route-[A-Za-z0-9-]+\/)?pirten\/[A-Za-z0-9_.-]+$/.test(model) ||
+    (meta.model_provider === 'pirten' && /^[A-Za-z0-9_.-]+$/.test(model));
+}
+
 async function main() {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
@@ -235,6 +260,7 @@ async function main() {
   }
   let output;
   try {
+    if (process.argv[2] === '--interactive' && !interactivePirten(input)) return;
     output = handle(input);
   } catch (error) {
     // Never block the session because the budget guard itself failed.
