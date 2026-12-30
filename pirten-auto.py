@@ -23,6 +23,43 @@ else:
 
 PROMPT = "请先阅读项目根目录的 HANDOFF.md，核对当前代码与进度后，直接从「下一步」继续完成剩余任务。仅执行原任务授权范围内的工作，遇到需要用户确认的操作请停下说明。"
 
+ITERATION = re.compile(
+    r"第\s*(\d+)\s*版"
+    r"|(?:下一?|本|当前)?版\s*#?\s*(\d+)"
+    r"|迭代\s*#?\s*(\d+)"
+    r"|iteration\s*#?\s*(\d+)"
+    r"|^(\d+)\s*[·・:：\-—]",
+    re.IGNORECASE,
+)
+
+
+def clip(text, limit=48):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def handoff_subject(text):
+    """Name the iteration the handoff leads into, taken from its first heading, or None when it has none."""
+    heading = next((line.strip()[2:].strip() for line in text.splitlines() if line.strip().startswith("# ")), "")
+    if not heading:
+        return None
+    heading = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    match = ITERATION.search(heading)
+    if not match:
+        return f"「{clip(heading)}」"
+    number = next(group for group in match.groups() if group)
+    topic = re.sub(r"^[\s·・:：\-—,，、]+|[·・:：\-—,，、\s]+$", "", heading[match.end():])
+    topic = re.sub(r"^(?:迭代|iteration)[\s·・:：\-—,，、]+", "", topic, flags=re.IGNORECASE)
+    return f"第 {number} 版迭代（{clip(topic)}）" if topic else f"第 {number} 版迭代"
+
+
+def resume_prompt(path, base=PROMPT):
+    """Prefix the opening line with the handoff's iteration so a relayed session is not mistaken for the previous one."""
+    try:
+        subject = handoff_subject(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError):
+        return base
+    return f"继续{subject}：{base}" if subject else base
+
 
 def use_utf8_stdio():
     for stream in (sys.stdout, sys.stderr):
@@ -115,7 +152,7 @@ def handoff(path):
 
 
 def open_desktop(project, model):
-    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + PROMPT
+    prompt = f"本次交接使用 Pirten 的 {model}。请先核对当前项目。" + resume_prompt(Path(project) / "HANDOFF.md")
     query = urlencode({"path": str(project), "prompt": prompt}, quote_via=quote)
     subprocess.run(["/usr/bin/open", "-b", "com.openai.codex", "codex://threads/new?" + query],
                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -145,7 +182,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                "--model", model, "--json"]
     if effort:
         command.extend(["--effort", effort])
-    command.append(PROMPT)
+    command.append(resume_prompt(Path(project) / "HANDOFF.md"))
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
     try:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,

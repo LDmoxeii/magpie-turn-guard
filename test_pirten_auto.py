@@ -195,3 +195,47 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.resume()
             self.assertEqual(self.path.read_text(), data)
+
+
+class HandoffPromptTests(unittest.TestCase):
+    def handoff(self, text):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / 'HANDOFF.md'
+        path.write_text(text, encoding='utf-8')
+        return path
+
+    def test_opening_names_next_iteration_from_heading(self):
+        path = self.handoff('# 支付双后端对照 · 01～23 已合入，下一版 24 交班前查在途款\n\n## 1. 当前总目标\n目标 已完成 验证 下一步 约束\n')
+        self.assertEqual(runner['resume_prompt'](path),
+                         '继续第 24 版迭代（交班前查在途款）：' + runner['PROMPT'])
+
+    def test_opening_names_ordinal_iteration_and_drops_separator(self):
+        path = self.handoff('# 第 25 版迭代：修复结算清单分页与筛选条件\n目标 已完成 验证 下一步 约束\n')
+        self.assertEqual(runner['resume_prompt'](path),
+                         '继续第 25 版迭代（修复结算清单分页与筛选条件）：' + runner['PROMPT'])
+
+    def test_opening_accepts_iteration_word_and_leading_number(self):
+        for heading in ('# 迭代 26 · 在途款清单续查', '# 26 · 在途款清单续查'):
+            path = self.handoff(heading + '\n目标 已完成 验证 下一步 约束\n')
+            self.assertEqual(runner['resume_prompt'](path),
+                             '继续第 26 版迭代（在途款清单续查）：' + runner['PROMPT'])
+
+    def test_opening_uses_heading_when_it_has_no_iteration_number(self):
+        path = self.handoff('# 在途款分页修复\n目标 已完成 验证 下一步 约束\n')
+        self.assertEqual(runner['resume_prompt'](path), '继续「在途款分页修复」：' + runner['PROMPT'])
+
+    def test_opening_keeps_base_prompt_without_heading_or_file(self):
+        path = self.handoff('目标 已完成 验证 下一步 约束\n')
+        self.assertEqual(runner['resume_prompt'](path), runner['PROMPT'])
+        self.assertEqual(runner['resume_prompt'](path.with_name('missing.md')), runner['PROMPT'])
+
+    def test_launch_gives_child_the_iteration_prompt(self):
+        path = self.handoff('# 第 24 版 · 在途款\n目标 已完成 验证 下一步 约束\n')
+        with patch('subprocess.Popen') as spawn:
+            process = spawn.return_value.__enter__.return_value
+            process.wait.return_value = 0
+            process.stdout = [json.dumps({'type': 'turn.completed'})]
+            runner['launch']('codex', str(path.parent), 'magpie', 'pirten/model', managed=True)
+            command = spawn.call_args.args[0]
+            self.assertEqual(command[-1], '继续第 24 版迭代（在途款）：' + runner['PROMPT'])
