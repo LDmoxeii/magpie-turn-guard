@@ -136,7 +136,7 @@ def show_thread(thread_id):
 def launch(binary, project, provider, model, effort=None, managed=False, show=False, extra_dirs=None, prompt=PROMPT):
     if provider == "codey_router":
         provider, model = "magpie", model.split("/", 1)[1]
-    command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
+    command = [binary, "exec", "--cd", str(project), "--sandbox", "danger-full-access",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
                "--model", model, "--json"]
     for directory in extra_dirs or ():
@@ -347,9 +347,31 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 launch(binary, project, *candidate, managed=True, show=show,
                        extra_dirs=workspace_roots(source, project), prompt=prompt)
                 print('续跑结束，继续等待新交接。')
-            except (SystemExit, OSError):
-                print('续跑失败，请在 Codex 检查会话。')
+            except (SystemExit, OSError) as error:
+                print(f'续跑失败，请在 Codex 检查会话。{error}', flush=True)
                 previous = handoff(target)
+
+
+def codex_candidates():
+    candidates = [shutil.which("codex")]
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        runtime = Path(os.environ["LOCALAPPDATA"]) / "Codey" / "codex-runtime"
+        candidates += sorted(runtime.glob("*/codex.exe"), key=lambda path: path.stat().st_mtime, reverse=True)
+    return [candidate for candidate in candidates if candidate]
+
+
+def codex_binary(candidates=None):
+    if candidates is None:
+        candidates = codex_candidates()
+    for candidate in candidates:
+        try:
+            help_text = subprocess.run([candidate, "exec", "--help"], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "--approvals-reviewer" in help_text and "--effort" in help_text:
+            return candidate
+    return candidates[0] if candidates else None
 
 
 if __name__ == "__main__":
@@ -366,7 +388,7 @@ if __name__ == "__main__":
     project = Path(directory).expanduser().resolve()
     if not directory or not project.is_dir():
         parser.error("项目目录无效")
-    binary = shutil.which("codex")
+    binary = codex_binary()
     if (args.desktop or args.show_thread) and sys.platform != "darwin":
         print("桌面交接需要 macOS。")
         sys.exit(1)

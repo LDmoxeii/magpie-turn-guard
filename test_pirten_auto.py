@@ -3,6 +3,7 @@ import io
 import json
 import os
 import runpy
+import subprocess
 import tempfile
 import time
 import unittest
@@ -255,3 +256,18 @@ class StaleRolloutMtimeTests(unittest.TestCase):
                 self.assertEqual(command[0], "codex")
                 self.assertEqual(command[command.index("--cd") + 1], str(project))
                 self.assertEqual(command[command.index("--model") + 1], "pirten/gpt-6.3-astra")
+
+
+class CodexBinaryTests(unittest.TestCase):
+    def test_skips_binary_without_required_exec_flags(self):
+        old = "C:/fake/old/codex.exe"
+        new = "C:/fake/new/codex.exe"
+
+        def fake_run(command, **kwargs):
+            text = "--approvals-reviewer --effort" if command[0] == new else "--sandbox"
+            return subprocess.CompletedProcess(command, 0, stdout=text)
+
+        with patch("subprocess.run", side_effect=fake_run):
+            self.assertEqual(runner["codex_binary"]([old, new]), new)
+            self.assertEqual(runner["codex_binary"]([old]), old)
+            self.assertIsNone(runner["codex_binary"]([]))
