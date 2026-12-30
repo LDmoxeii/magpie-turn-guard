@@ -225,3 +225,23 @@ test("Pirten chat and short requests without folding are sanitized; logs omit va
     console.log = previous
   }
 })
+
+
+test("explicit aliases require selection and apply Pirten protection before folding", () => {
+  const options = { providers: ["mirror"], pirtenAliases: [" MIRROR ", "*"], logCompactions: false }
+  const ctx = { provider: { id: "mirror" }, options, reject: status => status, protocol: "responses" }
+  const body = { model: "Mirror/demo", input: [{ role: "user", content: "SPDX-License-Identifier: AGPL-3.0-only" }] }
+  assert.equal(onRequest(body, ctx), 403)
+  const input = Array.from({ length: 110 }, () => [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }]).flat()
+  const guarded = onProvider({ input }, ctx)
+  assert.equal(guarded.max_output_tokens, 65535)
+  assert.equal(guarded.input.length, input.length)
+  assert.equal(onRequest({ ...body, model: "mirror2/demo" }, ctx), undefined)
+  for (const change of [{ providers: ["pirten"] }, { pirtenGuardEnabled: false }, { mode: "paused" }]) {
+    const disabled = { ...ctx, options: { ...options, ...change } }
+    assert.equal(onRequest(body, disabled), undefined)
+    assert.equal(onProvider(body, disabled), undefined)
+  }
+  assert.equal(onRequest(body, { ...ctx, options: { ...options, pirtenAliases: [] } }), undefined)
+  assert.equal(onProvider(body, { ...ctx, path: "/responses/compact" }), undefined)
+})

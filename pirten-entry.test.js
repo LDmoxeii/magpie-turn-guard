@@ -102,3 +102,26 @@ test('plugin starts one managed watcher, resumes once and stops on disable', asy
     assert.deepEqual(results, [[0, null]], logs.join('\n'))
   }
 })
+
+
+test('settings round-trip explicit aliases and group them with Pirten only', () => {
+  const html = readFileSync(new URL('./page/index.html', import.meta.url), 'utf8')
+  const fields = {}
+  for (const [, id] of html.matchAll(/id="([\w-]+)"/g)) {
+    fields[id] = { children: [], replaceChildren() { this.children = [] }, appendChild(child) { this.children.push(child) } }
+  }
+  const document = {
+    getElementById: id => fields[id], querySelector: () => null, querySelectorAll: () => [],
+    createElement: () => ({ setAttribute() {}, addEventListener() {} }),
+  }
+  const source = readFileSync(new URL('./page/app.js', import.meta.url), 'utf8')
+  const ui = runInNewContext(source.replace(/\ninit\(\)\s*$/, '\n({ fillForm, collectForm })'), { document })
+  ui.fillForm({ providers: ['mirror'], pirtenAliases: ['Mirror', 'mirror', '*', 'invalid/id'] })
+  assert.deepEqual(Array.from(ui.collectForm().pirtenAliases), ['mirror'])
+  assert.equal(fields['pirten-count'].textContent, '已选 1 家')
+  assert.equal(fields['pirten-provider-chips'].children.length, 2)
+  assert.equal(fields['provider-chips'].children.length, 0)
+  ui.fillForm({ providers: ['mirror'] })
+  assert.equal(fields['pirten-aliases'].value, '')
+  assert.equal(fields['provider-chips'].children.length, 1)
+})

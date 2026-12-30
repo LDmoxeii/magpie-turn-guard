@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
@@ -134,6 +135,10 @@ def show_thread(thread_id):
         print("桌面打开失败，CLI 仍在运行，请勿重复发送。", flush=True)
 
 
+class LaunchFailed(OSError):
+    """Popen failed before the CLI could accept a task."""
+
+
 def launch(binary, project, provider, model, effort=None, managed=False, show=False):
     command = [binary, "exec", "--cd", str(project), "--sandbox", "workspace-write",
                "--approvals-reviewer", "user", "-c", 'model_provider="' + provider + '"',
@@ -142,9 +147,13 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
         command.extend(["--effort", effort])
     command.append(PROMPT)
     print("已确认 Pirten 交接，正在创建新的 Codex CLI 会话。", flush=True)
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
-                          encoding="utf-8", errors="replace",
-                          stderr=subprocess.DEVNULL if managed else None) as process:
+    try:
+        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace",
+                                 stderr=subprocess.DEVNULL if managed else None)
+    except OSError as exc:
+        raise LaunchFailed("Codex 进程未能启动。") from exc
+    with child as process:
         completed = False
         thread_id = None
         for line in process.stdout:
@@ -162,7 +171,7 @@ def launch(binary, project, provider, model, effort=None, managed=False, show=Fa
                 item = event.get("item", {})
                 if not managed and item.get("type") == "agent_message":
                     print(item.get("text", ""), flush=True)
-            elif event.get("type") == "turn.completed":
+            if event.get("type") == "turn.completed":
                 completed = True
         if process.wait() or not completed:
             raise SystemExit("续跑未正常结束，请检查 Codex 输出和项目状态。为避免重复执行，已停止监听。")
@@ -202,9 +211,84 @@ def lock_file(stream):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def load_history(path, lock):
+    # Keep the original lock inode stable and import the pre-1.4.4 digest.
+    if path.is_symlink():
+        raise ValueError("invalid state path")
+    if not path.exists():
+        lock.seek(0)
+        digest = lock.read(65).strip()
+        history = {digest: "completed"} if digest else {}
+    else:
+        if path.stat().st_size > 16384:
+            raise ValueError("oversized state")
+        history = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(history, dict) or len(history) > 128:
+        raise ValueError("invalid state")
+    for digest, status in history.items():
+        if not re.fullmatch(r"[a-f0-9]{64}", digest) or status not in (
+                "starting", "failed", "uncertain", "completed", "draft"):
+            raise ValueError("invalid state entry")
+    return history
+
+
+def record_status(path, history, digest, status):
+    updated = history.copy()
+    updated.pop(digest, None)
+    updated[digest] = status
+    if len(updated) > 128:
+        del updated[next(iter(updated))]
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as stream:
+            temp = Path(stream.name)
+            json.dump(updated, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    history.clear()
+    history.update(updated)
+
+
+def resume_once(path, history, current, project, binary, candidate, managed, desktop, show, disconnected):
+    digest = current[1]
+    if history.get(digest) not in (None, "failed"):
+        return
+    for attempt in range(2):
+        record_status(path, history, digest, "starting")
+        try:
+            if desktop:
+                open_desktop(project, candidate[1])
+            else:
+                launch(binary, project, *candidate, managed=managed, show=show)
+        except LaunchFailed:
+            record_status(path, history, digest, "failed")
+            if attempt:
+                print("Codex 启动失败，请检查安装和权限后手动续接。", flush=True)
+                if not managed:
+                    raise SystemExit(1)
+                return
+            print("Codex 进程未启动，2 秒后重试一次。", flush=True)
+            if disconnected(2) or handoff(project / "HANDOFF.md") != current:
+                return
+            continue
+        except (SystemExit, OSError, subprocess.SubprocessError):
+            record_status(path, history, digest, "uncertain")
+            print("交接结果待核对，请检查 Codex 会话，避免重复执行。", flush=True)
+            if not managed:
+                raise SystemExit(1)
+            return
+        record_status(path, history, digest, "draft" if desktop else "completed")
+        if managed and not desktop:
+            print("续跑结束，继续等待新交接。", flush=True)
+        return
+
+
 def watch(project, home, binary, managed=False, desktop=False, show=False):
-    if managed:
-        disconnected = watch_stdin()
+    disconnected = watch_stdin() if managed else time.sleep
     sessions = home / "sessions"
     if not managed and not sessions.is_dir():
         raise SystemExit("找不到本地 Codex 会话目录。")
@@ -221,6 +305,14 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                     raise SystemExit("此项目已有交接监听或续跑任务。")
                 if disconnected(1):
                     return
+        state_path = state / (key + ".json")
+        try:
+            history = load_history(state_path, lock)
+        except (ValueError, OSError):
+            print("交接记录损坏或无法读取，请人工核对后恢复记录。", flush=True)
+            raise SystemExit(1)
+        if any(status in ("starting", "uncertain") for status in history.values()):
+            print("存在结果待核对的交接，请在 Codex 检查历史会话。", flush=True)
         if managed:
             if disconnected(0):
                 return
@@ -276,35 +368,11 @@ def watch(project, home, binary, managed=False, desktop=False, show=False):
                 continue
             if handoff(target) != current or (managed and disconnected(0)):
                 continue
-            lock.seek(0)
-            if lock.read().strip() == digest:
-                previous = current
-                continue
-            lock.seek(0)
-            lock.truncate()
-            lock.write(digest)
-            lock.flush()
-            os.fsync(lock.fileno())
-            if desktop:
-                previous = current
-                try:
-                    open_desktop(project, candidates[0][1])
-                except (OSError, subprocess.SubprocessError):
-                    print("无法打开 Codex 桌面，请在项目中新建对话并发送「阅读 HANDOFF.md 继续执行」。", flush=True)
-                    if not managed:
-                        sys.exit(1)
-                if not managed:
-                    return
-                continue
-            if not managed:
-                return launch(binary, project, *candidates[0], show=show)
             previous = current
-            try:
-                launch(binary, project, *candidates[0], managed=True, show=show)
-                print('续跑结束，继续等待新交接。')
-            except (SystemExit, OSError):
-                print('续跑失败，请在 Codex 检查会话。')
-                previous = handoff(target)
+            resume_once(state_path, history, current, project, binary, candidates[0],
+                        managed, desktop, show, disconnected)
+            if not managed:
+                return
 
 
 if __name__ == "__main__":

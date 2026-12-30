@@ -120,3 +120,78 @@ class WindowsCompatTests(unittest.TestCase):
             process.stdout = [json.dumps({"type": "turn.completed"})]
             runner["launch"]("codex", "/tmp/demo", "magpie", "pirten/model", managed=True)
             self.assertEqual(spawn.call_args.kwargs.get("encoding"), "utf-8")
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.project = Path(folder.name)
+        self.path = self.project / 'state.json'
+        self.lock = self.project / 'lock'
+        self.lock.touch()
+        self.target = self.project / 'HANDOFF.md'
+        self.target.write_text('目标 已完成 验证 下一步 约束', encoding='utf-8')
+        self.current = runner['handoff'](self.target)
+        self.digest = self.current[1]
+
+    def history(self):
+        with self.lock.open() as lock:
+            return runner['load_history'](self.path, lock)
+
+    def resume(self, wait=lambda seconds: False):
+        runner['resume_once'](self.path, self.history(), self.current, self.project, 'codex',
+                              ('pirten', 'model', None), True, False, False, wait)
+
+    def test_start_failure_retries_once_and_records_success(self):
+        with patch('subprocess.Popen') as spawn:
+            child = spawn.return_value
+            proc = child.__enter__.return_value
+            proc.stdout = [json.dumps({'type': 'turn.completed'})]
+            proc.wait.return_value = 0
+            spawn.side_effect = [OSError(), child]
+            self.resume()
+            self.resume()
+            self.assertEqual(spawn.call_count, 2)
+            self.assertEqual(self.history()[self.digest], 'completed')
+
+    def test_bounded_retry_and_changed_file(self):
+        with patch('subprocess.Popen', side_effect=OSError()) as spawn:
+            self.resume()
+            self.assertEqual(spawn.call_count, 2)
+            self.assertEqual(self.history()[self.digest], 'failed')
+            self.resume(lambda seconds: self.target.unlink())
+            self.assertEqual(spawn.call_count, 3)
+
+    def test_no_replay_after_uncertain_execution_or_old_digest(self):
+        with patch('subprocess.Popen') as spawn:
+            self.lock.write_text(self.digest)
+            self.resume()
+            spawn.assert_not_called()
+            self.lock.write_text('')
+            proc = spawn.return_value.__enter__.return_value
+            proc.stdout = [json.dumps({'type': 'thread.started', 'thread_id': 'demo'})]
+            proc.wait.return_value = 1
+            self.resume()
+            self.resume()
+            self.assertEqual(self.history()[self.digest], 'uncertain')
+            spawn.assert_called_once()
+
+    def test_atomic_failure_preserves_last_record(self):
+        history = {}
+        runner['record_status'](self.path, history, self.digest, 'starting')
+        with patch('os.replace', side_effect=OSError()), self.assertRaises(OSError):
+            runner['record_status'](self.path, history, self.digest, 'completed')
+        self.assertEqual(history, self.history())
+        self.assertEqual(history[self.digest], 'starting')
+        with patch('subprocess.Popen') as spawn:
+            self.resume()
+            spawn.assert_not_called()
+        self.assertEqual(set(self.project.iterdir()), {self.path, self.lock, self.target})
+
+    def test_corrupt_record_is_not_overwritten(self):
+        for data in ('{', '[]', '{"bad": "completed"}'):
+            self.path.write_text(data)
+            with self.assertRaises(ValueError):
+                self.resume()
+            self.assertEqual(self.path.read_text(), data)

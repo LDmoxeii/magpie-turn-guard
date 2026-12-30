@@ -3,6 +3,7 @@ const DEFAULTS = {
   turnGuardEnabled: true,
   openMindsEnabled: true,
   pirtenGuardEnabled: true,
+  pirtenAliases: [],
   pirtenAutoEnabled: false,
   pirtenDesktop: false,
   pirtenDesktopAuto: false,
@@ -209,8 +210,13 @@ function tokenSetting(id, fallback) {
   return Math.min(Number(input.max), Math.max(Number(input.min), Number(input.value))) * 10000
 }
 
-function getPolicyForKey(key) {
-  if (key === "pirten") return "pirten"
+function pirtenAliases() {
+  return parseList(document.getElementById("pirten-aliases").value)
+    .map(id => id.toLowerCase()).filter(id => id !== "pirten" && /^[a-z0-9_.-]+$/.test(id))
+}
+
+function getPolicyForKey(key, aliases) {
+  if (key === "pirten" || aliases.includes(key)) return "pirten"
   if (tokenProviders.has(key)) return "token"
   return "turn"
 }
@@ -257,16 +263,17 @@ function renderProviderChips() {
     const id = provider.id.trim()
     if (id && id !== "*") byId.set(id.toLowerCase(), { ...provider, id })
   }
-  for (const id of ids) {
+  const aliases = pirtenAliases()
+  for (const id of [...ids, "pirten", ...aliases]) {
     if (id !== "*" && !byId.has(id.toLowerCase())) byId.set(id.toLowerCase(), { id })
   }
   const allChoices = Array.from(byId.values())
-  const nonPirtenChoices = allChoices.filter(provider => provider.id.toLowerCase() !== "pirten")
-  const pirtenChoice = byId.get("pirten") || { id: "pirten" }
+  const nonPirtenChoices = allChoices.filter(provider => getPolicyForKey(provider.id.toLowerCase(), aliases) !== "pirten")
+  const pirtenChoices = ["pirten", ...aliases].map(id => byId.get(id))
   const groups = [
     { policy: "token", boxId: "token-provider-chips", countId: "token-count", list: nonPirtenChoices },
     { policy: "turn", boxId: "provider-chips", countId: "turn-count", list: nonPirtenChoices },
-    { policy: "pirten", boxId: "pirten-provider-chips", countId: "pirten-count", list: [pirtenChoice] },
+    { policy: "pirten", boxId: "pirten-provider-chips", countId: "pirten-count", list: pirtenChoices },
   ]
   for (const group of groups) {
     const box = document.getElementById(group.boxId)
@@ -275,7 +282,7 @@ function renderProviderChips() {
     for (const provider of group.list) {
       const key = provider.id.toLowerCase()
       const assigned = active.has("*") || active.has(key)
-      const selected = assigned && getPolicyForKey(key) === group.policy
+      const selected = assigned && getPolicyForKey(key, aliases) === group.policy
       if (selected) count++
       const button = document.createElement("button")
       button.type = "button"
@@ -330,6 +337,7 @@ function fillForm(raw) {
     ? src.pirtenGuardEnabled !== false
     : src.callGuardEnabled !== false
   document.getElementById("pirten-guard-toggle").checked = pirtenGuardEnabled
+  document.getElementById("pirten-aliases").value = Array.isArray(o.pirtenAliases) ? o.pirtenAliases.join(", ") : ""
   document.getElementById("pirten-project").value = o.pirtenAutoProject || ""
   document.getElementById("pirten-auto").checked = o.pirtenAutoEnabled === true
   document.getElementById("pirten-desktop").checked = o.pirtenDesktop === true
@@ -378,6 +386,7 @@ function collectForm() {
   return {
     enabled,
     turnGuardEnabled: document.getElementById("turn-guard-toggle").checked,
+    pirtenAliases: pirtenAliases(),
     pirtenGuardEnabled: document.getElementById("pirten-guard-toggle").checked,
     pirtenAutoEnabled: document.getElementById("pirten-auto").checked,
     pirtenDesktop: document.getElementById("pirten-desktop").checked,
@@ -659,12 +668,13 @@ async function init() {
     "handoff-keep",
     "providers-input",
     "pirten-project",
+    "pirten-aliases",
     "hosts-input",
   ]
   fields.forEach((id) => {
     const field = document.getElementById(id)
     field.addEventListener("input", () => {
-      if (id === "providers-input") {
+      if (id === "providers-input" || id === "pirten-aliases") {
         renderProviderChips()
       } else if (field.type === "number") {
         syncModeUI()

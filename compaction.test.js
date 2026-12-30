@@ -252,3 +252,38 @@ test("Pirten emits read-only handoff threshold logs without mutating requests or
     console.log = origLog
   }
 })
+
+
+const foldContext = { protocol: "responses", provider: { id: "demo" },
+  options: { providers: ["demo"], maxTurns: 20, keepRecentTurns: 10, logCompactions: false } }
+const call = id => ({ type: "function_call", name: "example", call_id: id, arguments: "{}" })
+const output = id => ({ type: "function_call_output", call_id: id, output: "done" })
+
+test("fold keeps interleaved and unfinished tool groups intact", () => {
+  for (const end of [[], [output("b")]]) {
+    const group = [call("a"), call("b"), output("a"), call("c"), output("c"), ...end]
+    const input = [...history(9), { role: "user", content: "run" }, ...group, ...history(12)]
+    const folded = onProvider({ input }, foldContext)
+    assert.deepEqual(folded.input.filter(item => item.call_id), group)
+  }
+  assert.equal(onProvider({ input: [call("open"), ...history(25)] }, foldContext), undefined)
+})
+
+test("orphan, duplicate, missing ID and mismatched result disable Responses folding", () => {
+  for (const items of [[output("a")], [call("a"), output("a"), call("a")], [call("")],
+    [call("a"), { ...output("a"), type: "custom_tool_call_output" }]]) {
+    assert.equal(onProvider({ input: [...items, ...history(25)] }, foldContext), undefined)
+  }
+})
+
+test("budget recheck counts protected content and reports an irreducible overrun without text", t => {
+  const logs = []
+  t.mock.method(console, "log", line => logs.push(line))
+  const input = [...history(5), { role: "user", content: "private".repeat(50000) }, { role: "assistant", content: "final" }]
+  input[1] = { role: "assistant", content: "x".repeat(90000) }
+  const result = onProvider({ input }, { protocol: "responses", provider: { id: "openminds" },
+    options: { providers: ["openminds"], openMindsTokenBudget: 100000 } })
+  assert.deepEqual(result.input.slice(-2), input.slice(-2))
+  assert.match(logs.join(" "), /over budget after fold/)
+  assert.doesNotMatch(logs.join(" "), /private/)
+})

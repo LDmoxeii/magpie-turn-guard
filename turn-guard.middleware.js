@@ -100,7 +100,6 @@ function tokenBudgetCut(body, turns, protectedItems, opts) {
   }
   if (remaining <= openMindsTokenBudget) return 0
   let cut = 0
-  const initial = remaining
   remaining += opts.maxDigestChars
   while (remaining > openMindsTokenBudget && cut < costs.length - 1) {
     const target = remaining - openMindsFoldStep
@@ -108,10 +107,7 @@ function tokenBudgetCut(body, turns, protectedItems, opts) {
       remaining -= costs[cut++]
     }
   }
-  if (remaining > openMindsTokenBudget && opts.logCompactions && typeof console !== "undefined") {
-    console.log(`[magpie-turn-guard] ~${Math.min(initial, remaining)} tokens after budget check, latest turn and instructions preserved`)
-  }
-  return remaining < initial ? cut : 0
+  return cut
 }
 
 function clampInt(val, fallback, min, max) {
@@ -155,6 +151,9 @@ function resolveOptions(raw) {
     turnGuardEnabled: src.turnGuardEnabled !== false,
     openMindsEnabled: src.openMindsEnabled !== false,
     pirtenGuardEnabled,
+    pirtenAliases: Array.isArray(src.pirtenAliases)
+      ? src.pirtenAliases.filter(id => typeof id === "string" && /^[a-z0-9_.-]+$/i.test(id.trim())).map(id => id.trim().toLowerCase())
+      : [],
     tokenProviders: Array.isArray(src.tokenProviders)
       ? src.tokenProviders.filter(id => typeof id === "string" && id.trim()).map(id => id.trim().toLowerCase())
       : DEFAULT_OPTIONS.tokenProviders,
@@ -557,17 +556,37 @@ function hasResponsesCompaction(input) {
   return Array.isArray(input) && input.some((item) => item && item.type === "compaction")
 }
 
+// A pending call can stay in the retained suffix. Never split an interleaved group.
+function safeTurnCuts(input, turns) {
+  const pending = new Map()
+  const seen = new Set()
+  const cuts = []
+  let turn = 0
+  for (let index = 0; index < input.length; index++) {
+    const item = input[index]
+    const hosted = item && ((item.execution === "server" &&
+      (item.type === "tool_search_call" || item.type === "tool_search_output")) ||
+      (item.type === "mcp_call" && item.call_id == null))
+    if (!hosted && isResponsesCallItem(item)) {
+      const id = item.call_id
+      if (typeof id !== "string" || !id.trim() || seen.has(id)) return []
+      seen.add(id)
+      pending.set(id, item.type === "tool_search_call" ? "tool_search_output" : item.type + "_output")
+    } else if (!hosted && isResponsesOutputItem(item)) {
+      if (pending.get(item.call_id) !== item.type) return []
+      pending.delete(item.call_id)
+    }
+    if (turn < turns.length && turns[turn].afterToolsEnd === index) {
+      turn++
+      if (!pending.size && turn < turns.length) cuts.push(turn)
+    }
+  }
+  return cuts
+}
+
 function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, digestEpoch, opts, retainedInstructions) {
   const totalTurns = turns.length
   const rawCutIdx = turns[cutTurns - 1].afterToolsEnd + 1
-  const foldedCallIds = new Set()
-  for (let index = firstModelIdx; index < rawCutIdx; index++) {
-    const item = input[index]
-    if (isResponsesCallItem(item) && typeof item.call_id === "string") {
-      foldedCallIds.add(item.call_id)
-    }
-  }
-
   const foldedItems = []
   const keptTail = []
   for (let index = firstModelIdx; index < rawCutIdx; index++) {
@@ -576,14 +595,7 @@ function buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedIt
     }
     else foldedItems.push(input[index])
   }
-  for (let index = rawCutIdx; index < input.length; index++) {
-    const item = input[index]
-    if (isResponsesOutputItem(item) && typeof item.call_id === "string" && foldedCallIds.has(item.call_id)) {
-      foldedItems.push(item)
-      continue
-    }
-    keptTail.push(item)
-  }
+  for (let index = rawCutIdx; index < input.length; index++) keptTail.push(input[index])
 
   const keptTurns = totalTurns - cutTurns
   const digestText = buildResponsesDigest(foldedItems, { epoch: digestEpoch, cutTurns, keptTurns, totalTurns }, opts)
@@ -608,7 +620,7 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
   const protectedItems = new Set()
   const retainedInstructions = selectRetainedInstructions(input, firstModelIdx, input.length)
   let cutTurns
-  let segment
+  const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
   if (useTokens) {
     let latestUser = -1
     for (let index = firstModelIdx; index < input.length; index++) {
@@ -618,19 +630,40 @@ function compactResponsesBody(body, opts, ctx, useTokens) {
     for (const index of retainedInstructions.keys()) protectedItems.add(index)
     if (latestUser >= 0) protectedItems.add(latestUser)
     cutTurns = tokenBudgetCut(body, turns, protectedItems, opts)
-    segment = `tokens-${cutTurns}`
   } else {
-    const stride = Math.max(5, opts.maxTurns - opts.keepRecentTurns)
-    segment = Math.ceil((totalTurns - opts.maxTurns) / stride)
-    cutTurns = Math.min(totalTurns - 1, segment * stride)
+    const batches = Math.ceil((totalTurns - opts.maxTurns) / stride)
+    cutTurns = Math.min(totalTurns - 1, batches * stride)
   }
   if (!cutTurns) return undefined
-  const keptTurns = totalTurns - cutTurns
-  const nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, segment, opts, retainedInstructions)
-
-  if (opts.rotateCacheKey && typeof nextBody.prompt_cache_key === "string" && nextBody.prompt_cache_key) {
-    nextBody.prompt_cache_key = `${nextBody.prompt_cache_key}-ep${segment}`
+  const cuts = safeTurnCuts(input, turns)
+  const log = opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function"
+  if (!cuts.length) {
+    if (log) console.log("[magpie-turn-guard] skipped fold: no safe tool boundary")
+    return undefined
   }
+  let position = 0
+  while (position + 1 < cuts.length && cuts[position + 1] <= cutTurns) position++
+  if (!useTokens && totalTurns - cuts[position] > opts.maxTurns && position + 1 < cuts.length) position++
+  let nextBody, segment
+  while (true) {
+    cutTurns = cuts[position]
+    segment = useTokens ? "tokens-" + cutTurns : Math.ceil(cutTurns / stride)
+    nextBody = buildFoldedResponsesBody(body, input, firstModelIdx, turns, protectedItems, cutTurns, segment, opts, retainedInstructions)
+    if (opts.rotateCacheKey && typeof nextBody.prompt_cache_key === "string" && nextBody.prompt_cache_key) {
+      nextBody.prompt_cache_key += "-ep" + segment
+    }
+    if (!useTokens) break
+    const size = estimateTokens(nextBody)
+    if (size <= opts.openMindsTokenBudget) break
+    if (position === cuts.length - 1) {
+      if (log) console.log("[magpie-turn-guard] over budget after fold: ~" + size + " tokens, protected content retained")
+      if (size >= estimateTokens(body)) return undefined
+      break
+    }
+    // Bound rebuilds even for histories with thousands of tiny turns.
+    position = Math.ceil((position + cuts.length - 1) / 2)
+  }
+  const keptTurns = totalTurns - cutTurns
 
   if (opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
     const prov = ctx && ctx.provider && ctx.provider.id ? ctx.provider.id : "upstream"
@@ -1070,11 +1103,18 @@ function rightsSource(item) {
   return "消息"
 }
 
+function isPirten(id, opts) {
+  return id === "pirten" || opts.pirtenAliases.includes(id)
+}
+
 export function onRequest(body, ctx) {
-  if (!body || typeof body.model !== "string" || !/^pirten\//i.test(body.model) ||
+  if (!body || typeof body.model !== "string" ||
       !ctx || typeof ctx.reject !== "function" || /\/compact\/?$/.test(ctx.path || "")) return
   const opts = resolveOptions(ctx.options)
-  if (!opts.pirtenGuardEnabled || !matchesProvider({ provider: { id: "pirten" } }, opts)) return
+  const slash = body.model.indexOf("/")
+  if (slash < 1) return
+  const id = body.model.slice(0, slash).toLowerCase()
+  if (!isPirten(id, opts) || !opts.pirtenGuardEnabled || !matchesProvider({ provider: { id } }, opts)) return
   let advisory = ""
   for (const field of ["input", "messages", "instructions", "system"]) {
     if (!body[field]) continue
@@ -1107,7 +1147,7 @@ export function onProvider(body, ctx) {
     ? ctx.provider.id.trim().toLowerCase()
     : ""
 
-  if (providerId === "pirten") {
+  if (isPirten(providerId, opts)) {
     if (!opts.pirtenGuardEnabled) return undefined
     if (
       (protocol === "responses" || Array.isArray(body.input)) &&
