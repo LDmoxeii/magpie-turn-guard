@@ -123,7 +123,7 @@
           <span>启用 Pirten 保护</span>
         </label>
       </div>
-      <p class="policy-desc">启用保护并选中 Pirten 后，明确指定 <code>pirten/</code> 的请求会预检授权风险。发现部分受限许可或版权与保留权利声明时本地拒发，不删除声明。别名路由不保证覆盖，预检不能证明授权。</p>
+      <p class="policy-desc">仅对选中的 <code>pirten/</code> 请求预检。普通版权页脚仅提醒；受限许可、专有保密声明和附保留权利声明的疑似源码会拒发并提示位置。请先在本地核实来源，避免输出依赖源码和网页全文。</p>
       <div id="pirten-provider-chips" class="chips" role="group" aria-label="Pirten 合规保护供应商"></div>
       <div class="toggles-row">
         <label class="check-item">
@@ -156,6 +156,7 @@
         <div class="pirten-guide-actions">
           <button type="button" id="copy-pirten-setup-btn" class="btn-secondary btn-compact">复制官方交接配置命令</button>
           <button type="button" id="copy-pirten-resume-btn" class="btn-secondary btn-compact">复制新会话续接开场白</button>
+          <button type="button" id="copy-pirten-recover-btn" class="btn-secondary btn-compact">复制安全恢复指令</button>
           <span id="pirten-copy-status" class="copy-status" aria-live="polite"></span>
         </div>
       </div>

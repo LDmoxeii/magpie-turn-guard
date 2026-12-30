@@ -1034,22 +1034,40 @@ function logPirtenHandoffReminder(body, protocol, opts) {
   }
 }
 
-const restrictiveLicense = /\b(?:SPDX-License-Identifier\s*:\s*[^\r\n]{0,120}\b(?:A|L)?GPL[-\d]|GNU\s+(?:Affero\s+|Lesser\s+)?General Public License\b)|(?:^|[\r\n])\s*(?:#|\/\/+|\/\*+|\*)?\s*(?:proprietary and confidential|confidential and proprietary)\b/i
-const rightsNotice = /(?:copyright\s*(?:\(c\)|©)?\s*\d{4}|©\s*\d{4}|版权所有)/i
-const restrictedUse = /all rights reserved|未经.{0,25}(?:授权|许可|同意).{0,25}(?:不得|禁止)|禁止转载|保留所有权利/i
+const restrictedLicense = /\bSPDX-License-Identifier\s*:\s*[^\r\n]{0,120}\b(?:A|L)?GPL(?:-|\d|\b)|(?:^|[\r\n])\s*(?:[#/*]+\s*)?GNU\s+(?:Affero\s+|Lesser\s+)?General Public License\s*(?:$|[\r\n]|Version\s+\d)/i
+const confidentialNotice = /(?:^|[\r\n])\s*(?:[#/*]+\s*)?(?:proprietary and confidential|confidential and proprietary)\b/i
+const rightsNotice = /copyright\s*(?:\(c\)|©)?\s*\d{4}|©\s*\d{4}|版权所有/i
+const limitedUse = /未经.{0,25}(?:授权|许可|同意).{0,25}(?:不得|禁止)|禁止转载|(?:may not be|not permitted to) (?:copied|reproduced|redistributed|redistribute|copy)/i
+const sourceSyntax = /(?:^|[\r\n])\s*(?:export\s+)?(?:function\s+\w+\s*\(|(?:class|def)\s+\w+|(?:const|let|var)\s+\w+\s*=|#include\s*[<"]|import\s+\w+\s+from\b)/
 
-function hasRightsRisk(value, depth = 0) {
+function rightsFinding(value, depth = 0) {
   if (typeof value === "string") {
-    return restrictiveLicense.test(value) || (rightsNotice.test(value) && restrictedUse.test(value))
+    if (restrictedLicense.test(value)) return "受限许可声明"
+    if (confidentialNotice.test(value)) return "专有保密声明"
+    if (!rightsNotice.test(value)) return ""
+    if (limitedUse.test(value)) return "明确限制转载或复制"
+    if (!/all rights reserved|保留所有权利/i.test(value)) return ""
+    return sourceSyntax.test(value) ? "源码附保留权利声明" : "提示"
   }
-  if (!value || typeof value !== "object" || depth > 24) return false
-  if (Array.isArray(value)) return value.some(item => hasRightsRisk(item, depth + 1))
-  if (value.type === "reasoning" || value.type === "compaction") return false
+  if (!value || typeof value !== "object" || depth > 24 || value.type === "reasoning" || value.type === "compaction") return ""
+  let advisory = ""
   for (const key of Object.keys(value)) {
     if (key === "encrypted_content" || key === "signature" || key === "image_url") continue
-    if (hasRightsRisk(value[key], depth + 1)) return true
+    const reason = rightsFinding(value[key], depth + 1)
+    if (reason && reason !== "提示") return reason
+    if (reason) advisory = reason
   }
-  return false
+  return advisory
+}
+
+function rightsSource(item) {
+  if (!item || typeof item !== "object") return "输入"
+  if (item.role === "tool" || /_call_output$/.test(item.type || "") || item.type === "tool_result" ||
+      (Array.isArray(item.content) && item.content.some(part => part && part.type === "tool_result"))) return "工具输出"
+  if (item.role === "assistant") return "助手回复"
+  if (item.role === "system" || item.role === "developer") return "指令"
+  if (item.role === "user") return "用户输入"
+  return "消息"
 }
 
 export function onRequest(body, ctx) {
@@ -1057,8 +1075,24 @@ export function onRequest(body, ctx) {
       !ctx || typeof ctx.reject !== "function" || /\/compact\/?$/.test(ctx.path || "")) return
   const opts = resolveOptions(ctx.options)
   if (!opts.pirtenGuardEnabled || !matchesProvider({ provider: { id: "pirten" } }, opts)) return
-  if (hasRightsRisk(body.input) || hasRightsRisk(body.messages) || hasRightsRisk(body.instructions) || hasRightsRisk(body.system)) {
-    return ctx.reject(403, "百轮守护：发现需核实授权的内容，本次请求未发送至 Pirten。请在本机核对来源和商业转许可权，不要删除版权声明；仅使用有权提交的材料。")
+  let advisory = ""
+  for (const field of ["input", "messages", "instructions", "system"]) {
+    if (!body[field]) continue
+    const items = Array.isArray(body[field]) ? body[field] : [body[field]]
+    for (let index = 0; index < items.length; index++) {
+      const reason = rightsFinding(items[index])
+      if (!reason) continue
+      const category = field === "system" || field === "instructions" ? "系统指令" : rightsSource(items[index])
+      const location = (index < items.length - 1 ? "历史" : "") + category + "（" + field + " 第 " + (index + 1) + " 项）"
+      if (reason === "提示") {
+        advisory = location
+        continue
+      }
+      return ctx.reject(403, "百轮守护：" + location + "含" + reason + "，本次未发送至 Pirten。请在本地核实转许可权，勿删除版权声明。历史内容无法核实时，请用插件的「复制安全恢复指令」在新会话继续。")
+    }
+  }
+  if (advisory && opts.logCompactions && typeof console !== "undefined" && typeof console.log === "function") {
+    console.log("[magpie-turn-guard] Pirten 授权提醒：" + advisory + "含版权声明，请核实来源。仅提示，未拦截。")
   }
 }
 

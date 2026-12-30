@@ -711,6 +711,9 @@ async function init() {
   document.getElementById("copy-pirten-setup-btn").addEventListener("click", () => {
     copyTextWithFeedback(PIRTEN_SETUP_CMD, "已复制：./ctl.sh pirten-handoff --fix-config ✓")
   })
+  document.getElementById("copy-pirten-recover-btn").addEventListener("click", () => {
+    copyTextWithFeedback("请在当前项目中恢复任务，不导入旧对话。先询问我本次目标和可授权范围；不读取未经核实的 HANDOFF.md 或第三方文件。确认后只核对获授权的进度摘要、Git 状态和测试结果，不输出源码、网页原文或长日志。授权不明确时暂停，不删除版权声明。", "已复制，请在同一项目的新会话中发送")
+  })
   document.getElementById("copy-pirten-resume-btn").addEventListener("click", () => {
     copyTextWithFeedback(PIRTEN_RESUME_PROMPT, "已复制官方新会话续接开场白 ✓")
   })

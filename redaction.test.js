@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { onProvider, onRequest } from "./turn-guard.middleware.js"
 
 test("Pirten preflight rejects restricted tool outputs without altering or disclosing them", () => {
-  for (const output of ["Copyright 2025 Example. All rights reserved.", "SPDX-License-Identifier: AGPL-3.0-only", "版权所有 未经授权不得转载", "// Proprietary and confidential"]) {
+  for (const output of ["Copyright 2025 Example. All rights reserved.\nfunction example() {}", "SPDX-License-Identifier: AGPL-3.0-only", "版权所有 未经授权不得转载", "// Proprietary and confidential"]) {
     const request = { model: "pirten/model", input: [{ type: "custom_tool_call_output", output }] }
     const original = structuredClone(request)
     const context = { options: { providers: ["pirten"] }, reject: (status, message) => ({ status, message }) }
@@ -29,6 +29,30 @@ test("Pirten preflight preserves ordinary text, license discussion and opaque da
 
 const options = { providers: ["pirten", "other"], logCompactions: false }
 const ctx = { provider: { id: "pirten" }, protocol: "responses", options }
+test("Pirten distinguishes a historical footer from restricted history without leaking text", () => {
+  const logs = []
+  const original = console.log
+  const context = { options, reject: (status, message) => ({ status, message }) }
+  const input = [{ type: "custom_tool_call_output", output: "Copyright 2025 PrivateExample. All rights reserved." },
+    { role: "user", content: "有更新到公网吗" }]
+  try {
+    console.log = message => logs.push(message)
+    assert.equal(onRequest({ model: "pirten/model", input }, context), undefined)
+    context.options = { ...options, logCompactions: true }
+    assert.equal(onRequest({ model: "pirten/model", input }, context), undefined)
+    assert.equal(logs.length, 1)
+    assert.match(logs[0], /历史工具输出.*第 1 项/)
+    assert.doesNotMatch(logs[0], /PrivateExample/)
+    input[0].output = [input[0].output, "SPDX-License-Identifier: GPL-3.0-only"]
+    const result = onRequest({ model: "pirten/model", input }, context)
+    assert.equal(result.status, 403)
+    assert.match(result.message, /历史工具输出.*受限许可.*安全恢复/)
+    assert.doesNotMatch(result.message, /PrivateExample/)
+  } finally {
+    console.log = original
+  }
+})
+
 const sample = "synthetic-only-".repeat(3)
 
 test("Pirten omits complete credential headers from code, curl and history", () => {
