@@ -1,11 +1,12 @@
 {
   "name": "magpie-turn-guard",
-  "version": "1.4.3",
+  "version": "1.5.0-codey.1",
   "main": "./server.js",
   "description": "Magpie gateway middleware with per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
   "type": "module",
   "files": [
     "turn-guard.middleware.js",
+    "pirten-history.hooks.js",
     "page/index.html",
     "page/style.css",
     "page/app.js",
@@ -41,6 +42,7 @@
       "en": "Per-provider turn-count folding, token-budget folding, and Pirten compliant protection.",
       "zh": "按供应商独立配置按轮数压缩、按 token 压缩，以及 Pirten 合规保护与官方交接辅助。"
     },
+    "hooks": "./pirten-history.hooks.js",
     "middleware": "./turn-guard.middleware.js",
     "icon": "page/icon.svg",
     "page": {

@@ -186,6 +186,7 @@ class Breaker:
         self.last_worker = None
         self.starting = False
         self.early_events = {}
+        self.stream_usage = {}
         self.retry_model = None
         self.retry_count = 0
         self.retry_deadline = None
@@ -250,6 +251,7 @@ class Breaker:
         self.starting = True
         self.retry_model = model if via_gateway else None
         self.early_events.clear()
+        self.stream_usage.clear()
 
     def identify(self, worker):
         if not isinstance(worker, str) or not worker:
@@ -297,10 +299,20 @@ class Breaker:
             return
         signal = reason
         if stream_matches(row, self.retry_model):
+            # The ledger can open before thread.started. Retain numbers only,
+            # keyed by session, so simultaneous workers never share counters.
+            success = (not reason and row.get('status') == 200 and row.get('stop') == 'completed' and
+                       isinstance(row.get('out'), int) and row['out'] > 0)
+            for session in sessions:
+                metrics = self.stream_usage.setdefault(session, dict(request_attempts=0, successful_requests=0, input_tokens=None))
+                metrics['request_attempts'] += 1
+                if success:
+                    metrics['successful_requests'] += 1
+                    value = row.get('in')
+                    metrics['input_tokens'] = value if type(value) is int and value >= 0 else None
             if reason == 'gateway' and transient_failure(row):
                 signal = 'transient'
-            elif (not reason and row.get('status') == 200 and row.get('stop') == 'completed' and
-                  isinstance(row.get('out'), int) and row['out'] > 0):
+            elif success:
                 signal = 'recovered'
         if not signal:
             return

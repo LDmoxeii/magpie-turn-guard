@@ -6,12 +6,13 @@ import { closeSync, mkdirSync, openSync, readFileSync, readSync, renameSync, sta
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readSubmitted } from './pirten-history.hooks.js';
 
 export const LIMIT_TOKENS = 250_000;
 export const LIMIT_TURNS = 100;
 const DEFAULTS = Object.freeze({
-  warn: 185_000, force: 220_000, repeat: 15_000,
-  warnTurns: 80, forceTurns: 92, repeatTurns: 10,
+  prepare: 160_000, warn: 185_000, force: 220_000, repeat: 15_000,
+  prepareTurns: 70, warnTurns: 75, forceTurns: 92, repeatTurns: 10,
 });
 const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 
@@ -27,7 +28,9 @@ export function thresholds(env = process.env) {
   const warnTurns = positiveInt(env.PIRTEN_BUDGET_WARN_TURNS, DEFAULTS.warnTurns);
   const forceTurns = Math.max(positiveInt(env.PIRTEN_BUDGET_FORCE_TURNS, DEFAULTS.forceTurns), warnTurns + 1);
   const repeatTurns = positiveInt(env.PIRTEN_BUDGET_REPEAT_TURNS, DEFAULTS.repeatTurns);
-  return { warn, force, repeat, warnTurns, forceTurns, repeatTurns };
+  const prepare = Math.min(DEFAULTS.prepare, warn);
+  const prepareTurns = Math.min(DEFAULTS.prepareTurns, warnTurns);
+  return { prepare, warn, force, repeat, prepareTurns, warnTurns, forceTurns, repeatTurns };
 }
 
 // Latest model input size for the session: token_usage_record (written as the response lands) or
@@ -70,8 +73,7 @@ export function lastInputTokens(transcriptPath) {
   return null;
 }
 
-// Model responses so far. Pirten counts one 轮 per model response and rejects the 100th call,
-// and the rollout writes exactly one event_msg/token_count per model response.
+// Conservative upper-budget signal only. Never used as evidence for minimum turns.
 export function transcriptTurns(transcriptPath) {
   if (!transcriptPath) return null;
   let text;
@@ -89,15 +91,17 @@ export function transcriptTurns(transcriptPath) {
     } catch {
       continue;
     }
-    if (record.type === "event_msg" && record.payload?.type === "token_count") turns += 1;
+    if (record.type === 'event_msg' && record.payload?.type === 'token_count' &&
+        Number.isSafeInteger(record.payload.info?.last_token_usage?.input_tokens)) turns += 1;
   }
   return turns;
 }
 
 export function stageFor(tokens, env = process.env, turns = null) {
-  const { warn, force, warnTurns, forceTurns } = thresholds(env);
+  const { prepare, warn, force, prepareTurns, warnTurns, forceTurns } = thresholds(env);
   if (tokens >= force || (Number.isSafeInteger(turns) && turns >= forceTurns)) return "force";
   if (tokens >= warn || (Number.isSafeInteger(turns) && turns >= warnTurns)) return "warn";
+  if (tokens >= prepare || (Number.isSafeInteger(turns) && turns >= prepareTurns)) return 'prepare';
   return "normal";
 }
 
@@ -123,36 +127,41 @@ function writeState(file, state) {
 }
 
 function turnSuffix(turns) {
-  return Number.isSafeInteger(turns) ? `；模型回复已 ${turns} 轮（Pirten ${LIMIT_TURNS} 轮上限）` : "";
+  return Number.isSafeInteger(turns) ? `；预算信号 ${turns} 轮（本地用量/提交历史较大值，非平台审核，调用上限 ${LIMIT_TURNS}）` : "";
 }
 
 export function warnMessage(tokens, turns = null) {
-  return `【上下文预算预警】本会话模型输入已 ${tokens} tokens（Pirten 硬上限 ${LIMIT_TOKENS}，只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)}）${turnSuffix(turns)}。`
-    + "请开始收尾：完成当前这一步后不要再开新工作或读大文件；按 AGENTS.md 写好 HANDOFF.md 五节（§4 第一条指令前单独一行「下一场开场白：…」），"
-    + "收尾消息也附上这一行并提示新开会话阅读 HANDOFF.md 继续执行，写完即停。";
+  return `【上下文预算预警】本会话模型输入 ${tokens ?? '未知'} tokens（Pirten 上限 ${LIMIT_TOKENS}）${turnSuffix(turns)}。`
+    + '不要开新工作或读大文件。保留交接余量，只做当前步骤有界的必要校验；原任务已满足验收条件就直接交付。'
+    + '若仍有实质工作或余量不足，按 AGENTS.md 写 HANDOFF.md 五节及下一场开场白，以「持续任务：HANDOFF」明确交接；禁止凑轮。';
 }
 
 export function forceMessage(tokens, turns = null) {
-  return `【上下文预算硬限】本会话模型输入已 ${tokens} tokens，距 Pirten ${LIMIT_TOKENS} 上限只剩约 ${Math.max(0, LIMIT_TOKENS - tokens)} tokens${turnSuffix(turns)}。`
+  return `【上下文预算硬限】本会话模型输入 ${tokens ?? '未知'} tokens，Pirten 上限 ${LIMIT_TOKENS}${turnSuffix(turns)}。`
     + "现在不能再做普通工作：只能用 apply_patch 一次性更新 HANDOFF.md（五节齐全，「下一场开场白：…」行放在 §4 第一条指令前），"
     + "然后用一条简短的最终消息收尾并附上该行。";
 }
 
 export function isHandoffCall(input) {
-  try {
-    return JSON.stringify(input?.tool_input ?? "").includes("HANDOFF.md");
-  } catch {
-    return false;
-  }
+  const tool = input?.tool_input;
+  const text = typeof tool === 'string' ? tool : tool?.patch ?? tool?.input ?? tool?.command ?? tool?.code;
+  if (typeof text !== 'string') return false;
+  if (/^apply_patch\s+HANDOFF\.md$/.test(text)) return true;
+  const patch = text.replaceAll('\\n', '\n');
+  const files = [...patch.matchAll(/\*\*\* (Add File|Update File|Delete File|Move to): ([^\r\n]+)/g)];
+  return files.length === 1 && ['Add File', 'Update File'].includes(files[0][1]) &&
+    /(?:^|[\\/])HANDOFF\.md$/.test(files[0][2].trim());
 }
 
 export function handoffMessage(message) {
   const text = String(message || "");
-  return /\bHANDOFF\.md\b/i.test(text) || /^持续任务[：:]\s*(?:COMPLETED|BLOCKED|PAUSED)\b/m.test(text);
+  return /^持续任务[：:]\s*(?:COMPLETED|BLOCKED|PAUSED)\b/m.test(text) ||
+    (text.includes('HANDOFF.md') && (/^持续任务[：:]\s*HANDOFF\b/m.test(text) ||
+      /请(?:新开(?:一个)?会话|在新会话中?)[^。！？]{0,100}?(?:阅读|读取)\s*`?HANDOFF\.md`?[\s，,]*(?:继续执行|接续)/.test(text)));
 }
 
-function shouldWarn(state, tokens, turns, thr) {
-  if (!Number.isSafeInteger(state.warnedAt) || state.warnedAt > tokens) return true;
+function shouldWarn(state, tokens, turns, thr, stage) {
+  if (state.stage !== stage || !Number.isSafeInteger(state.warnedAt) || state.warnedAt > tokens) return true;
   if (tokens - state.warnedAt >= thr.repeat) return true;
   if (!Number.isSafeInteger(turns)) return false;
   if (!Number.isSafeInteger(state.warnedTurnsAt) || state.warnedTurnsAt > turns) return true;
@@ -167,8 +176,15 @@ function markWarned(state, tokens, turns) {
 // Returns the hook stdout JSON object for one hook event, or undefined when nothing should be said.
 export function handle(input, env = process.env) {
   const tokens = lastInputTokens(input?.transcript_path);
-  if (tokens == null) return undefined;
-  const turns = transcriptTurns(input?.transcript_path);
+  const usageRecords = transcriptTurns(input?.transcript_path);
+  let history;
+  try {
+    history = readSubmitted(input?.session_id, env.PIRTEN_WORKER_MODEL || input?.model, env);
+  } catch (error) {
+    // A malformed external snapshot must not disable the independent hard ceiling.
+    process.stderr.write(`pirten-budget-hook: history unavailable (${error.code || error.name})\n`);
+  }
+  const turns = history ? Math.max(usageRecords || 0, history.assistant_turns) : usageRecords;
   const thr = thresholds(env);
   const stage = stageFor(tokens, env, turns);
   const event = input?.hook_event_name;
@@ -176,6 +192,9 @@ export function handle(input, env = process.env) {
   const state = file ? readState(file) : {};
   let output;
 
+  const advisory = () => stage === 'prepare'
+    ? `【提前整理】输入 ${tokens ?? '未知'} tokens${turnSuffix(turns)}。整理当前进度，尽早完成必要验证，评估剩余工作；不因提醒交接。`
+    : stage === 'force' ? forceMessage(tokens, turns) : warnMessage(tokens, turns);
   if (event === "PreToolUse") {
     if (stage === "force") {
       if (!isHandoffCall(input)) {
@@ -187,23 +206,31 @@ export function handle(input, env = process.env) {
           },
         };
       }
-    } else if (stage === "warn" && shouldWarn(state, tokens, turns, thr)) {
+    } else if (stage !== 'normal' && shouldWarn(state, tokens, turns, thr, stage)) {
       markWarned(state, tokens, turns);
-      output = { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: warnMessage(tokens, turns) } };
+      output = { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: advisory() } };
     }
   } else if (event === "PostToolUse") {
-    if (stage !== "normal" && shouldWarn(state, tokens, turns, thr)) {
+    if (stage !== "normal" && shouldWarn(state, tokens, turns, thr, stage)) {
       markWarned(state, tokens, turns);
       output = {
         hookSpecificOutput: {
           hookEventName: "PostToolUse",
-          additionalContext: stage === "force" ? forceMessage(tokens, turns) : warnMessage(tokens, turns),
+          additionalContext: advisory(),
         },
       };
     }
   } else if (event === "Stop") {
-    if (stage !== "normal" && !input.stop_hook_active && !handoffMessage(input.last_assistant_message)) {
-      output = { decision: "block", reason: stage === "force" ? forceMessage(tokens, turns) : warnMessage(tokens, turns) };
+    const message = input.last_assistant_message || '';
+    const minimum = Number(env.PIRTEN_WORKER_MINIMUM);
+    const terminal = handoffMessage(message);
+    if (stage === 'force' && !terminal && !input.stop_hook_active) {
+      output = { decision: 'block', reason: forceMessage(tokens, turns) };
+    } else if (minimum && (!terminal || /^持续任务[：:]\s*COMPLETED\b/m.test(message)) &&
+               (!history || history.assistant_turns < minimum)) {
+      // decision:block would create another model request. Pause for a real GM decision instead.
+      const reason = history ? `已提交助手轮次 ${history.assistant_turns}，不足 ${minimum}` : '无法核实已提交助手轮次';
+      output = { continue: false, stopReason: `${reason}，不作正常完成。请 GM 核对原会话；勿为补轮次重派。` };
     }
   } else if (event === "PreCompact") {
     output = {
@@ -215,7 +242,11 @@ export function handle(input, env = process.env) {
 
   if (file) {
     state.tokens = tokens;
-    if (Number.isSafeInteger(turns)) state.turns = turns;
+    state.usage_records = usageRecords;
+    state.assistant_turns = history?.assistant_turns ?? null;
+    state.turns = turns;
+    state.turn_id = input.turn_id;
+    state.event = event;
     state.stage = stage;
     state.updatedAt = new Date().toISOString();
     writeState(file, state);
@@ -223,15 +254,20 @@ export function handle(input, env = process.env) {
   return output;
 }
 
-// Project hooks are additive: exec already has its own injection. Check the
-// active model, not the first turn's model or a project-wide provider setting.
+// The initial source is immutable across desktop takeovers. Only the process
+// that injected command hooks owns them; never exclude a later turn by origin.
 export function interactivePirten(input) {
-  if (!input?.transcript_path || input.agent_id) return false;
+  if (!input?.transcript_path || input.agent_id || process.env.PIRTEN_EXEC_BUDGET === '1') return false;
   const text = readFileSync(input.transcript_path, 'utf8');
   const first = JSON.parse(text.split('\n', 1)[0]);
   const meta = first.payload;
-  if (first.type !== 'session_meta' || !['vscode', 'appServer', 'cli'].includes(meta?.source) ||
+  if (first.type !== 'session_meta' || !['vscode', 'appServer', 'cli', 'exec'].includes(meta?.source) ||
       meta.id !== input.session_id) return false;
+  if (meta.source === 'exec') {
+    const starts = text.split('\n').filter(line => line.includes('"task_started"'))
+      .map(line => JSON.parse(line)).filter(row => row.type === 'event_msg' && row.payload.type === 'task_started');
+    if (starts.length < 2 || !input.turn_id || starts.at(-1).payload.turn_id !== input.turn_id) return false;
+  }
   let model = input.model;
   if (!model && input.turn_id) {
     for (const line of text.split('\n').reverse()) {

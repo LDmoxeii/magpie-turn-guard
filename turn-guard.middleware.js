@@ -1001,10 +1001,10 @@ function redactPirtenBody(body, logEnabled) {
   return result
 }
 
-const PIRTEN_HANDOFF_WARN_TURNS = 78
+const PIRTEN_HANDOFF_WARN_TURNS = 75
 const PIRTEN_HANDOFF_CRITICAL_TURNS = 92
-const PIRTEN_HANDOFF_WARN_TOKENS = 180000
-const PIRTEN_HANDOFF_CRITICAL_TOKENS = 230000
+const PIRTEN_HANDOFF_WARN_TOKENS = 185000
+const PIRTEN_HANDOFF_CRITICAL_TOKENS = 220000
 // English/code JSON tokenizes at roughly 4 ASCII characters per token; the old
 // 3-char estimate overreported by ~35% and fired CRITICAL below 200K real tokens.
 const PIRTEN_ASCII_CHARS_PER_TOKEN = 4
@@ -1036,11 +1036,11 @@ function logPirtenHandoffReminder(body, protocol, opts) {
   const approxK = Math.round(estTokens / 1000)
   if (turnCount >= PIRTEN_HANDOFF_CRITICAL_TURNS || estTokens >= PIRTEN_HANDOFF_CRITICAL_TOKENS) {
     console.log(
-      `[magpie-turn-guard] pirten CRITICAL: ${turnCount} turns / ~${approxK}K tokens — nearing 100-call / 250K cap; write HANDOFF.md and open a new session immediately (https://free.pirten.com/handoff)`
+      `[magpie-turn-guard] pirten CRITICAL: ${turnCount} turns / ~${approxK}K tokens — stop ordinary work; hand off remaining work only (https://free.pirten.com/handoff)`
     )
   } else if (turnCount >= PIRTEN_HANDOFF_WARN_TURNS || estTokens >= PIRTEN_HANDOFF_WARN_TOKENS) {
     console.log(
-      `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — reached official 78~80 turns / 180K~200K handoff threshold; write HANDOFF.md and open a new session (https://free.pirten.com/handoff)`
+      `[magpie-turn-guard] pirten handoff point: ${turnCount} turns / ~${approxK}K tokens — finish bounded validation or hand off remaining work (https://free.pirten.com/handoff)`
     )
   }
 }
